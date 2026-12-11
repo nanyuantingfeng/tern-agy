@@ -50,6 +50,20 @@ agy acp --sandbox (official Antigravity CLI subprocess)
 
 ## Installation
 
+### Homebrew (macOS & Linux)
+
+```sh
+brew install nanyuantingfeng/tap/agyx
+```
+
+### Shell Installer (prebuilt binary)
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/nanyuantingfeng/tern-agy/releases/latest/download/agyx-installer.sh | sh
+```
+
+### Build from Source
+
 Clone this repository and run `./install.sh` to build the release binary and install it to `~/.local/bin/agyx`:
 
 ```sh

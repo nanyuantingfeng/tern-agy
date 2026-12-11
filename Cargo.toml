@@ -4,6 +4,9 @@ version = "1.0.0"
 edition = "2024"
 license = "MIT"
 description = "A native Tern frontend for the official Antigravity CLI over ACP"
+repository = "https://github.com/nanyuantingfeng/tern-agy"
+homepage = "https://github.com/nanyuantingfeng/tern-agy#readme"
+readme = "README.md"
 
 [[bin]]
 name = "agyx"
@@ -35,3 +38,8 @@ tempfile = "3"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"

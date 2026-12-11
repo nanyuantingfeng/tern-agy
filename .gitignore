@@ -1,0 +1,9 @@
+/target/
+.env
+.env.*
+!.env.example
+*.log
+.tmp/
+/docs/
+__pycache__/
+*.pyc

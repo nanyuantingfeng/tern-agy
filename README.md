@@ -44,7 +44,7 @@ agy acp --sandbox (official Antigravity CLI subprocess)
 - **[Tern](https://docs.stencil.so/tern/)** terminal with Surface Protocol support *(optional for non-Tern fallback; `tern` on `PATH` enables `Open in split`)*
 - **Official Antigravity CLI (`agy`)** on `PATH` with `agy acp` support
 - **Rust toolchain `>= 1.85`** (Rust edition 2024) for building from source
-- **Linux clipboard tools (optional)**: `wl-clipboard` (Wayland) or `xclip` (X11) for local clipboard fallback (`./install.sh` installs the matching package automatically unless `--no-clipboard-deps` is passed)
+- **Linux clipboard tools (optional)**: `wl-clipboard` (Wayland) or `xclip` (X11) for local clipboard fallback
 
 ---
 
@@ -64,31 +64,15 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/nanyuantingfeng/tern-ag
 
 ### Build from Source
 
-Clone this repository and run `./install.sh` to build the release binary and install it to `~/.local/bin/agyx`:
+Clone this repository and install with Cargo into `~/.cargo/bin`:
 
 ```sh
 git clone https://github.com/nanyuantingfeng/tern-agy.git
 cd tern-agy
-./install.sh
+cargo install --path . --locked
 ```
 
 > Note: The repository is named `tern-agy` and compiles the `agyx` executable.
-
-Common installer flags:
-
-```sh
-./install.sh --link              # Symlink ~/.local/bin/agyx -> target/release/agyx
-./install.sh --link --force      # Replace an existing non-symlink binary
-./install.sh --no-doctor         # Skip post-install `agyx --doctor` check
-./install.sh --no-clipboard-deps # Skip automatic wl-clipboard / xclip setup on Linux
-./install.sh --uninstall         # Remove ~/.local/bin/agyx
-```
-
-Or install directly with Cargo into `~/.cargo/bin`:
-
-```sh
-cargo install --path .
-```
 
 ### First-Time Setup
 
@@ -113,9 +97,9 @@ cargo install --path .
 <details>
 <summary>Troubleshooting</summary>
 
-- **`agyx: command not found`**: Ensure `~/.local/bin` (or `~/.cargo/bin`) is on your `PATH`:
+- **`agyx: command not found`**: Ensure `~/.cargo/bin` (or Homebrew's `bin` directory) is on your `PATH`:
   ```sh
-  export PATH="$HOME/.local/bin:$PATH"
+  export PATH="$HOME/.cargo/bin:$PATH"
   ```
 - **Authentication required / session disconnected**: Run `agy acp --login` in your shell, or open `/account` (or `/login`) inside `agyx` to trigger the official terminal sign-in flow.
 - **Inspect environment as JSON**: Run `agyx --doctor --json` to check detected `agy` version, resolved `cwd`, and Tern environment variables (`TERM_PROGRAM` / `TERN_SESSION_ID`).

@@ -58,6 +58,22 @@ pub const AGY_SURFACE_CSS: &str = r#"
 .sf-tool:is([data-tk='command'], [data-tk='path'], [data-tk='pattern'], [data-tk='query']) .sf-tool-title {
   max-width: min(240px, 40%);
 }
+.sf-tool .sf-tool-approved {
+  display: inline-flex !important;
+  align-items: center !important;
+  align-self: center !important;
+  vertical-align: middle !important;
+  gap: 4px !important;
+  border-radius: 999px !important;
+  padding: 2px 9px 1px 8px !important;
+  line-height: 1.2 !important;
+  transform: translateY(-1px);
+}
+.sf-tool .sf-tool-approved > .ico {
+  flex: none;
+  align-self: center;
+  transform: translateY(-0.5px);
+}
 [data-role='agy.brand.avatar'] .av-face {
   background: light-dark(#ffffff, #1e2638) !important;
   box-shadow: inset 0 0 0 1px light-dark(rgb(0 0 0 / 10%), rgb(255 255 255 / 14%)) !important;
@@ -181,5 +197,45 @@ pub const AGY_SURFACE_CSS: &str = r#"
 }
 .sf-prefs:is(.sf-chat-spine *) .pf-seg > button {
   border-radius: 0 !important;
+}
+.sf-col[data-role='agy.followup.form'] {
+  width: 100%;
+  min-width: 0;
+  padding-right: 10px;
+  box-sizing: border-box;
+}
+.sf-col[data-role='agy.followup.form'] > .sf-field {
+  width: 100%;
+  min-width: 0;
+}
+.sf-col[data-role='agy.followup.options'] {
+  width: 100%;
+  min-width: 0;
+  align-items: stretch;
+}
+.sf-button[data-role='agy.followup.option'] {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  height: auto !important;
+  min-height: 28px;
+  padding: 6px 10px !important;
+  justify-content: flex-start !important;
+  align-items: flex-start !important;
+  text-align: left !important;
+  white-space: normal !important;
+  overflow-wrap: anywhere !important;
+  word-break: break-word !important;
+  line-height: 1.45 !important;
+  box-sizing: border-box;
+}
+.sf-button[data-role='agy.followup.option'] > span {
+  min-width: 0;
+  white-space: normal !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+  overflow-wrap: anywhere !important;
+  word-break: break-word !important;
+  text-align: left !important;
 }
 "#;

@@ -2433,7 +2433,10 @@ fn render_follow_up_panel(ctx: &RenderCtx<'_>) -> Node<Msg> {
             .into();
     };
 
-    let mut form_col = ui::col::<Msg>().key("form").gap(Gap::Md);
+    let mut form_col = ui::col::<Msg>()
+        .key("form")
+        .role("agy.followup.form")
+        .gap(Gap::Md);
     if !fu.message.is_empty() {
         form_col = form_col.child(ui::text(fu.message.clone()).wrap(Wrap::Word));
     }
@@ -2488,10 +2491,14 @@ fn render_follow_up_panel(ctx: &RenderCtx<'_>) -> Node<Msg> {
                     Some(QuestionAnswerValue::Text(s)) => s.as_str(),
                     _ => "",
                 };
-                let mut row = ui::row::<Msg>().gap(Gap::Xs).wrap(true);
+                let mut list = ui::col::<Msg>()
+                    .role("agy.followup.options")
+                    .gap(Gap::Xs);
                 for opt in options {
-                    row = row.child(
+                    list = list.child(
                         ui::button(opt.label.clone())
+                            .role("agy.followup.option")
+                            .title(opt.label.clone())
                             .size(ButtonSize::Sm)
                             .variant(if current == opt.value {
                                 ButtonVariant::Primary
@@ -2505,18 +2512,22 @@ fn render_follow_up_panel(ctx: &RenderCtx<'_>) -> Node<Msg> {
                             }),
                     );
                 }
-                fld = fld.child(row);
+                fld = fld.child(list);
             }
             QuestionFieldKind::MultiSelect { options, .. } => {
                 let selected = match ans {
                     Some(QuestionAnswerValue::Multi(list)) => list.as_slice(),
                     _ => &[],
                 };
-                let mut row = ui::row::<Msg>().gap(Gap::Xs).wrap(true);
+                let mut list = ui::col::<Msg>()
+                    .role("agy.followup.options")
+                    .gap(Gap::Xs);
                 for opt in options {
                     let is_on = selected.iter().any(|s| s == &opt.value);
-                    row = row.child(
+                    list = list.child(
                         ui::button(opt.label.clone())
+                            .role("agy.followup.option")
+                            .title(opt.label.clone())
                             .size(ButtonSize::Sm)
                             .on(is_on)
                             .variant(if is_on {
@@ -2531,7 +2542,7 @@ fn render_follow_up_panel(ctx: &RenderCtx<'_>) -> Node<Msg> {
                             }),
                     );
                 }
-                fld = fld.child(row);
+                fld = fld.child(list);
             }
             QuestionFieldKind::Text { .. }
             | QuestionFieldKind::Number { .. }

@@ -761,6 +761,94 @@ Claude Sonnet      Medium   40%         2099-01-01 02:00 UTC
     }
 
     #[test]
+    fn follow_up_select_options_render_as_vertical_wrapping_option_buttons() {
+        use crate::follow_up::{
+            FollowUpSessionState, QuestionField, QuestionFieldKind, QuestionOption,
+        };
+
+        let mut state = UiState::new(UserPrefs::default());
+        state.panel = Some(Panel::FollowUp);
+        let long_label = "(Recommended) 渐进式纯 Rust 原生架构（新增独立 Cargo Workspace 实现原生应用与核心引擎，暂保留现有 TS packages）";
+        state.follow_up = Some(FollowUpSessionState::new(
+            "elicit-wrap".to_string(),
+            "Follow-up input requested".to_string(),
+            "The agent has 1 question.".to_string(),
+            vec![
+                QuestionField {
+                    name: "arch".to_string(),
+                    label: "Choose architecture".to_string(),
+                    description: None,
+                    required: true,
+                    kind: QuestionFieldKind::SingleSelect {
+                        options: vec![QuestionOption {
+                            value: "gradual".to_string(),
+                            label: long_label.to_string(),
+                            description: None,
+                        }],
+                        default_value: None,
+                    },
+                },
+                QuestionField {
+                    name: "extras".to_string(),
+                    label: "Choose extras".to_string(),
+                    description: None,
+                    required: false,
+                    kind: QuestionFieldKind::MultiSelect {
+                        options: vec![QuestionOption {
+                            value: "a".to_string(),
+                            label: long_label.to_string(),
+                            description: None,
+                        }],
+                        default_value: vec![],
+                        min_items: None,
+                        max_items: None,
+                    },
+                },
+            ],
+        ));
+
+        let session_state = SessionUiState::new("sess-1", None);
+        let session_names = HashMap::new();
+        let ignored_paths = HashSet::new();
+        let image_blobs = HashMap::new();
+        let ctx = RenderCtx {
+            state: &state,
+            cwd: Path::new("/tmp/agyx"),
+            executable: "agy",
+            sandbox_enabled: true,
+            agent_name: None,
+            additional_dirs: 0,
+            active_session_id: "sess-1",
+            has_agent: true,
+            capabilities: AgentSessionCapabilities::default(),
+            prompt_capabilities: AgentPromptCapabilities::default(),
+            entries: &[],
+            session_state: &session_state,
+            session_names: &session_names,
+            ignored_paths: &ignored_paths,
+            permissions: &[],
+            suggestions: &[],
+            at_matches: &[],
+            active_plan: None,
+            draft_budget: None,
+            agent_avatar_blob: None,
+            image_blobs: &image_blobs,
+            can_annotate_images: false,
+            layout: ResponsiveLayout::compute(120, 40),
+            now_ms: 1_200,
+            hud_age_ms: 0,
+            stream_rate: None,
+        };
+
+        let doc = Doc::from_view(render_view(&ctx)).expect("follow-up view reconciles");
+        let serialized = serde_json::to_string(&Doc::new().ops(&doc, "s0")).unwrap();
+        assert!(serialized.contains("\"agy.followup.form\""));
+        assert!(serialized.contains("\"agy.followup.options\""));
+        assert!(serialized.contains("\"agy.followup.option\""));
+        assert!(serialized.contains(long_label));
+    }
+
+    #[test]
     fn usage_panel_renders_compact_remaining_report_with_stats_and_table() {
         let mut state = UiState::new(UserPrefs::default());
         state.panel = Some(Panel::Usage);

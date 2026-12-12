@@ -197,7 +197,7 @@ Type `/` in the composer to filter both local frontend commands and any workflow
 **Composer & Editing**
 - `Enter`: Send prompt (or queue while busy; selects highlighted `/` or `@` completion)
 - `Shift+Enter`: Insert newline
-- `Tab`: Select `/` completion or drill into `@dir/` directory (auto-attaches files)
+- `Tab`: Complete `/` command into composer, or drill into `@dir/` directory (auto-attaches files)
 - `Ctrl+A` / `Ctrl+E` (or `Cmd+Left` / `Cmd+Right`): Line start / end
 - `Ctrl+Left` / `Ctrl+Right` or `Alt+B` / `Alt+F`: Jump by word
 - `Ctrl+W`, `Ctrl+U`, `Ctrl+K`: Delete word / to line start / to line end

@@ -247,6 +247,11 @@ pub fn command_query(text: &str) -> Option<&str> {
     }
 }
 
+pub fn complete_command_text(name: &str) -> String {
+    let trimmed = name.trim().trim_start_matches('/');
+    format!("/{trimmed} ")
+}
+
 pub fn filter_commands(commands: &[Command], query: &str) -> Vec<Command> {
     let needle = query.trim_start_matches('/').to_ascii_lowercase();
     if needle.is_empty() {
@@ -399,5 +404,10 @@ mod tests {
 
         assert_eq!(command_query("/mo"), Some("mo"));
         assert_eq!(command_query("/mo foo"), None);
+
+        let completed = complete_command_text("my-skill");
+        assert_eq!(completed, "/my-skill ");
+        assert_eq!(command_query(&completed), None);
+        assert_eq!(complete_command_text("/my-skill"), "/my-skill ");
     }
 }

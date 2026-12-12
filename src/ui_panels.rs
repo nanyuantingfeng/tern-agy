@@ -2119,7 +2119,7 @@ fn render_keys_panel(_ctx: &RenderCtx<'_>) -> Node<Msg> {
         .item("Enter", "Send prompt (or select highlighted / or @ completion)")
         .item("Shift+Enter / Alt+Enter", "Insert newline in composer")
         .item("Esc", "Close overlay, cancel active turn, or clear prompt")
-        .item("Tab / Shift+Tab", "Drill into @dir/ or cycle permission choices")
+        .item("Tab / Shift+Tab", "Complete /cmd, drill into @dir/, or cycle permission choices")
         .item("Ctrl+Y / Ctrl+N", "Allow once / Deny active permission request")
         .item("Ctrl+V", "Paste clipboard image or text into composer")
         .item("Ctrl+Z", "Undo composer edit")

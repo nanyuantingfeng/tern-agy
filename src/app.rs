@@ -25,9 +25,9 @@ use crate::clipboard_5522::{
     DISABLE_PASTE_EVENTS, ENABLE_PASTE_EVENTS, Osc5522Action, Osc5522State,
 };
 use crate::commands::{
-    Command, DEFAULT_MODE_ID, LocalCommand, command_catalog, command_query, config_values,
-    filter_commands, find_mode_option, find_model_option, find_thinking_option, resolve_command,
-    resolve_config_choice,
+    Command, DEFAULT_MODE_ID, LocalCommand, command_catalog, command_query, complete_command_text,
+    config_values, filter_commands, find_mode_option, find_model_option, find_thinking_option,
+    resolve_command, resolve_config_choice,
 };
 use crate::context_budget::{
     AttachmentSizeCache, DEFAULT_EMBEDDED_RESOURCE_BYTES, DraftBudgetInput,
@@ -1645,7 +1645,16 @@ impl App {
                 self.dirty = true;
                 return;
             }
-            if key.is("enter") || key.is("tab") {
+            if key.is("tab") {
+                let idx = self
+                    .state
+                    .command_selection
+                    .min(suggestions.len().saturating_sub(1));
+                let cmd = suggestions[idx].clone();
+                self.complete_command(cmd);
+                return;
+            }
+            if key.is("enter") {
                 let idx = self
                     .state
                     .command_selection
@@ -3240,16 +3249,25 @@ impl App {
         self.dirty = true;
     }
 
+    fn complete_command(&mut self, cmd: Command) {
+        let prev = self.sessions.active().draft.clone();
+        let text = complete_command_text(&cmd.name);
+        let next = Draft {
+            cursor: utf16_len(&text),
+            text,
+            anchor: None,
+        };
+        self.sessions.record_undo(prev, &next);
+        self.sessions.active_mut().draft = next;
+        self.state.autocomplete_dismissed = true;
+        self.state.command_selection = 0;
+        let _ = self.session.focus(self.sf, Some(DOCK_DRAFT_ID));
+        self.dirty = true;
+    }
+
     fn choose_command(&mut self, cmd: Command) {
         if cmd.hint.is_some() && cmd.local.is_none() {
-            let text = format!("/{} ", cmd.name);
-            self.sessions.active_mut().draft = Draft {
-                cursor: utf16_len(&text),
-                text,
-                anchor: None,
-            };
-            self.state.autocomplete_dismissed = true;
-            self.dirty = true;
+            self.complete_command(cmd);
             return;
         }
         if let Some(local) = cmd.local {

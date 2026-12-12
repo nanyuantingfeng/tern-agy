@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-12-13
+
+### Fixed
+
+- Render follow-up single/multi-select options as full-width vertical wrapping buttons inside the follow-up modal so long labels no longer clip at the right edge ([e8aff81](https://github.com/nanyuantingfeng/tern-agy/commit/e8aff81)).
+- Style the tool approval badge as a pill capsule with centered vertical alignment while preserving Tern's native theme colors ([e8aff81](https://github.com/nanyuantingfeng/tern-agy/commit/e8aff81)).
+
 ## [1.0.1] - 2026-12-12
 
 ### Fixed

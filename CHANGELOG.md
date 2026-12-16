@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.3] - 2026-12-16
+
+### Fixed
+
+- Abort ACP permission and elicitation cancellation-watcher Tokio tasks when requests are answered, cancelled, or cleaned up, and abort lingering prompt tasks on shutdown timeout ([4614b01](https://github.com/nanyuantingfeng/tern-agy/commit/4614b01)).
+- Evict both `conversations` and `ui_states` in `SessionStateManager::evict_oldest`, prune unused `image_blobs` across session switches/deletions/submissions, and scope message image blob keys by session ID to avoid cross-session collisions ([4614b01](https://github.com/nanyuantingfeng/tern-agy/commit/4614b01)).
+- Bound `read_workspace_text_preview` reads to `max_bytes + 1`, release buffer capacity on oversized OSC 5522 clipboard pastes and clean up unexpected error statuses, cap `AttachmentSizeCache` at 512 entries, and set `kill_on_drop(true)` on timed-out `tern` / desktop-notification child processes ([4614b01](https://github.com/nanyuantingfeng/tern-agy/commit/4614b01)).
+
+### Performance
+
+- Cache per-`ToolStep` render summaries, unified diff hunks, output previews, and shared `Arc` inspect payloads (`InspectTarget::Diff`/`Tool`), eliminating redundant per-frame `O(M*N)` LCS diff recomputation and large clones ([4614b01](https://github.com/nanyuantingfeng/tern-agy/commit/4614b01)).
+- Eliminate per-frame base64 image cloning in `ensure_all_image_blobs`, avoid full `SessionUiState` / transcript clones on draft submit, retry, and export, and reduce idle polling wakeups when a Tern session waker is available ([4614b01](https://github.com/nanyuantingfeng/tern-agy/commit/4614b01)).
+- Optimize `@` workspace filtering (`PreparedNeedle` hoisting and top-`k` selection), incremental UTF-16 inline token scanning, zero-allocation ASCII case-insensitive `/find` search, lazy `draft_key` cursor metrics, zero-copy streaming text chunks, and cached command catalog / parsed `/usage` quota rows / window title sync ([4614b01](https://github.com/nanyuantingfeng/tern-agy/commit/4614b01)).
+
 ## [1.0.2] - 2026-12-13
 
 ### Fixed

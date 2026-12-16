@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use agent_client_protocol::schema::v1::UsageUpdate;
@@ -179,10 +179,13 @@ pub fn compute_draft_context_budget(input: DraftBudgetInput<'_>) -> DraftContext
     }
 }
 
+const MAX_ATTACHMENT_SIZE_CACHE_ENTRIES: usize = 512;
+
 /// Synchronously accessed cache of attachment file byte sizes populated by background tasks.
 #[derive(Debug, Default)]
 pub struct AttachmentSizeCache {
     sizes: HashMap<String, u64>,
+    order: VecDeque<String>,
     in_flight: HashSet<String>,
 }
 
@@ -212,7 +215,15 @@ impl AttachmentSizeCache {
 
     pub fn record(&mut self, file_path: String, size: u64) {
         self.in_flight.remove(&file_path);
-        self.sizes.insert(file_path, size);
+        if self.sizes.insert(file_path.clone(), size).is_none() {
+            self.order.push_back(file_path);
+            while self.sizes.len() > MAX_ATTACHMENT_SIZE_CACHE_ENTRIES {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.sizes.remove(&oldest);
+            }
+        }
     }
 }
 
@@ -247,5 +258,20 @@ mod tests {
         assert!(budget.entries[0].capped);
         assert_eq!(budget.remaining_tokens, Some(10_000));
         assert_eq!(budget.level, DraftBudgetLevel::Tight);
+    }
+
+    #[test]
+    fn attachment_size_cache_evicts_oldest_entries_beyond_cap() {
+        let mut cache = AttachmentSizeCache::default();
+        for i in 0..(MAX_ATTACHMENT_SIZE_CACHE_ENTRIES + 50) {
+            cache.record(format!("file-{i}.txt"), i as u64);
+        }
+        assert_eq!(cache.snapshot().len(), MAX_ATTACHMENT_SIZE_CACHE_ENTRIES);
+        assert!(!cache.snapshot().contains_key("file-0.txt"));
+        assert!(
+            cache
+                .snapshot()
+                .contains_key(&format!("file-{}.txt", MAX_ATTACHMENT_SIZE_CACHE_ENTRIES + 49))
+        );
     }
 }

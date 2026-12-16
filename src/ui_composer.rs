@@ -16,14 +16,13 @@ use crate::context_budget::{DraftBudgetLevel, format_compact_tokens};
 use crate::files::{
     INLINE_IMAGE_GLYPH, WorkspaceEntryKind, extract_inline_reference_decor, image_mime_type,
 };
-use crate::model::{ToolStep, TranscriptEntry};
+use crate::model::{ToolStep, ToolStepCache, TranscriptEntry};
 use crate::permissions::{ApprovalAction, build_approval_choices};
 use crate::state::{InspectTarget, Panel};
-use crate::ui_transcript::{render_tool_body_nodes, startup_stage_label};
+use crate::ui_transcript::{render_cached_tool_body_nodes, startup_stage_label};
 use crate::ui::{Msg, RenderCtx};
 use crate::ui_format::{
     compact_single_line, format_context_usage, format_plan_summary, summarize_thought_topic,
-    summarize_tool_call,
 };
 
 pub const DOCK_DRAFT_ID: &str = "dock.composer-shell.composer.draft";
@@ -53,8 +52,9 @@ fn live_task_label(ctx: &RenderCtx<'_>) -> String {
                 return "Thinking".to_string();
             }
             TranscriptEntry::Tool(step) => {
-                let s = summarize_tool_call(&step.call, ctx.cwd);
-                return s.title;
+                let cached = step.cached_render(ctx.cwd);
+                let s = &cached.summary;
+                return s.title.clone();
             }
             _ => {}
         }
@@ -198,7 +198,6 @@ pub fn render_dock(ctx: &RenderCtx<'_>) -> Node<Msg> {
     // Ctrl+Y approves selected, Ctrl+N denies; Enter NEVER approves)
     if let Some(perm) = permission {
         let approval_call = &perm.request.tool_call;
-        let summary = summarize_tool_call(approval_call, ctx.cwd);
         let choices = build_approval_choices(&perm.request, ctx.cwd);
         let selected_idx = state.approval_choice.min(choices.len().saturating_sub(1));
 
@@ -208,8 +207,11 @@ pub fn render_dock(ctx: &RenderCtx<'_>) -> Node<Msg> {
             approved: None,
             started_at: None,
             ended_at: None,
+            cache: ToolStepCache::default(),
         };
-        let body_nodes = render_tool_body_nodes(&dummy_step, ctx.cwd, state.user_prefs.diff_mode);
+        let cached = dummy_step.cached_render(ctx.cwd);
+        let summary = &cached.summary;
+        let body_nodes = render_cached_tool_body_nodes(&cached, state.user_prefs.diff_mode);
 
         let mut btn_group = ui::buttons::<Msg>()
             .variant(ButtonsVariant::Toolbar)
@@ -248,9 +250,14 @@ pub fn render_dock(ctx: &RenderCtx<'_>) -> Node<Msg> {
             btn_group = btn_group.child(btn);
         }
 
-        let mut tool_card = ui::tool::<Msg>(summary.name.unwrap_or_else(|| "tool".to_string()))
+        let mut tool_card = ui::tool::<Msg>(
+            summary
+                .name
+                .clone()
+                .unwrap_or_else(|| "tool".to_string()),
+        )
             .key(format!("approval-{}", perm.id))
-            .title(summary.title)
+            .title(summary.title.clone())
             .status(Status::Pending)
             .note("Approval required")
             .child(ui::text(
@@ -267,8 +274,8 @@ pub fn render_dock(ctx: &RenderCtx<'_>) -> Node<Msg> {
         }
         tool_card = tool_card.child(btn_group);
 
-        if let Some(target) = summary.target {
-            tool_card = tool_card.target(target);
+        if let Some(target) = &summary.target {
+            tool_card = tool_card.target(target.clone());
         }
         if let Some(tk) = summary.target_kind {
             tool_card = tool_card.target_kind(match tk {
@@ -279,11 +286,11 @@ pub fn render_dock(ctx: &RenderCtx<'_>) -> Node<Msg> {
                 _ => TargetKind::Text,
             });
         }
-        if let Some(intent) = summary.intent {
-            tool_card = tool_card.intent(intent);
+        if let Some(intent) = &summary.intent {
+            tool_card = tool_card.intent(intent.clone());
         }
-        if let Some(full_cmd) = summary.full_command {
-            tool_card = tool_card.prop("command", full_cmd);
+        if let Some(full_cmd) = &summary.full_command {
+            tool_card = tool_card.prop("command", full_cmd.clone());
         }
         if ctx.permissions.len() > 1 {
             let queued_names: Vec<String> = ctx.permissions[1..]

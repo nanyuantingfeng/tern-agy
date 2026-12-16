@@ -1,10 +1,15 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use agent_client_protocol::schema::v1::{
     CompactionStatus, ContentBlock, EmbeddedResourceResource, NoticeSeverity, PlanEntry,
     SessionUpdate, ToolCall, ToolCallStatus, ToolCallUpdate,
 };
 use agent_client_protocol::schema::MaybeUndefined;
+
+use crate::ui_format::{CachedToolRender, build_cached_tool_render};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineImage {
@@ -43,6 +48,31 @@ pub enum ToolApproval {
     Denied,
 }
 
+/// Lazily populated per-`ToolStep` render cache (summary, diffs, body previews, shared call `Arc`).
+/// Cleared automatically whenever `Conversation` mutates the underlying `ToolCallUpdate`.
+#[derive(Default)]
+pub struct ToolStepCache {
+    inner: OnceLock<Arc<CachedToolRender>>,
+}
+
+impl std::fmt::Debug for ToolStepCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolStepCache")
+            .field("populated", &self.inner.get().is_some())
+            .finish()
+    }
+}
+
+impl Clone for ToolStepCache {
+    fn clone(&self) -> Self {
+        let next = OnceLock::new();
+        if let Some(existing) = self.inner.get() {
+            let _ = next.set(Arc::clone(existing));
+        }
+        Self { inner: next }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ToolStep {
     pub id: String,
@@ -50,6 +80,24 @@ pub struct ToolStep {
     pub approved: Option<ToolApproval>,
     pub started_at: Option<u64>,
     pub ended_at: Option<u64>,
+    pub cache: ToolStepCache,
+}
+
+impl ToolStep {
+    pub fn invalidate_cache(&mut self) {
+        self.cache = ToolStepCache::default();
+    }
+
+    pub fn cached_render(&self, cwd: &Path) -> Arc<CachedToolRender> {
+        if let Some(cached) = self.cache.inner.get()
+            && cached.cwd == cwd
+        {
+            return Arc::clone(cached);
+        }
+        let built = Arc::new(build_cached_tool_render(self, cwd));
+        let _ = self.cache.inner.set(Arc::clone(&built));
+        built
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -99,24 +147,30 @@ impl TranscriptEntry {
     }
 }
 
-pub fn content_text(content: &ContentBlock) -> String {
+pub fn content_text_cow(content: &ContentBlock) -> Cow<'_, str> {
     match content {
-        ContentBlock::Text(t) => t.text.clone(),
+        ContentBlock::Text(t) => Cow::Borrowed(t.text.as_str()),
         ContentBlock::ResourceLink(l) => {
             let label = l.title.as_deref().unwrap_or(&l.name);
-            format!("{label}\n{}", l.uri)
+            Cow::Owned(format!("{label}\n{}", l.uri))
         }
         ContentBlock::Resource(r) => match &r.resource {
-            EmbeddedResourceResource::TextResourceContents(t) => format!("{}\n{}", t.uri, t.text),
-            EmbeddedResourceResource::BlobResourceContents(b) => {
-                format!("{} (binary resource)", b.uri)
+            EmbeddedResourceResource::TextResourceContents(t) => {
+                Cow::Owned(format!("{}\n{}", t.uri, t.text))
             }
-            _ => String::new(),
+            EmbeddedResourceResource::BlobResourceContents(b) => {
+                Cow::Owned(format!("{} (binary resource)", b.uri))
+            }
+            _ => Cow::Borrowed(""),
         },
-        ContentBlock::Image(i) => format!("[Image: {}]", i.mime_type),
-        ContentBlock::Audio(a) => format!("[Audio: {}]", a.mime_type),
-        _ => String::new(),
+        ContentBlock::Image(i) => Cow::Owned(format!("[Image: {}]", i.mime_type)),
+        ContentBlock::Audio(a) => Cow::Owned(format!("[Audio: {}]", a.mime_type)),
+        _ => Cow::Borrowed(""),
     }
+}
+
+pub fn content_text(content: &ContentBlock) -> String {
+    content_text_cow(content).into_owned()
 }
 
 #[derive(Debug, Default)]
@@ -143,6 +197,10 @@ impl Conversation {
 
     fn touch(&mut self) {
         self.revision += 1;
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn current_plan(&self) -> Option<&AgentPlan> {
@@ -189,6 +247,7 @@ impl Conversation {
                     if step.started_at.is_some() && step.ended_at.is_none() {
                         step.ended_at = Some(now_ms);
                     }
+                    step.invalidate_cache();
                     changed = true;
                 }
             }
@@ -268,6 +327,7 @@ impl Conversation {
                 approved: None,
                 started_at: initial_active.then_some(now_ms),
                 ended_at: None,
+                cache: ToolStepCache::default(),
             })));
             self.tools.insert(call_id, idx);
             idx
@@ -309,18 +369,36 @@ impl Conversation {
             {
                 step.ended_at = Some(now_ms);
             }
+            step.invalidate_cache();
         }
         self.touch();
         idx
     }
 
+    #[cfg(test)]
     pub fn update(&mut self, update: &SessionUpdate, now_ms: u64, time: Option<String>) {
+        let _ = self.update_with_lazy_time(update, now_ms, || time);
+    }
+
+    /// Apply a `SessionUpdate`, evaluating `make_time` only when creating a new `ChatMessage`,
+    /// and returning the number of streamed agent characters (for live throughput telemetry).
+    pub fn update_with_lazy_time<F>(
+        &mut self,
+        update: &SessionUpdate,
+        now_ms: u64,
+        make_time: F,
+    ) -> u64
+    where
+        F: FnOnce() -> Option<String>,
+    {
+        let mut streamed_chars = 0u64;
         match update {
             SessionUpdate::AgentThoughtChunk(chunk) => {
-                let text = content_text(&chunk.content);
+                let text = content_text_cow(&chunk.content);
                 if text.is_empty() {
-                    return;
+                    return 0;
                 }
+                streamed_chars = text.chars().count() as u64;
                 let reuse = self
                     .active_thought_index
                     .is_some_and(|idx| idx + 1 == self.entries.len());
@@ -380,7 +458,7 @@ impl Conversation {
                             role,
                             message_id: msg_id,
                             text: String::new(),
-                            time,
+                            time: make_time(),
                             images: Vec::new(),
                         }));
                         if let Some(key) = map_key {
@@ -392,12 +470,19 @@ impl Conversation {
 
                 if let Some(TranscriptEntry::Message(msg)) = self.entries.get_mut(idx) {
                     if let ContentBlock::Image(img) = &chunk.content {
+                        if role == MessageRole::Agent {
+                            streamed_chars = content_text_cow(&chunk.content).chars().count() as u64;
+                        }
                         msg.images.push(InlineImage {
                             data: img.data.clone(),
                             mime_type: img.mime_type.clone(),
                         });
                     } else {
-                        msg.text.push_str(&content_text(&chunk.content));
+                        let text = content_text_cow(&chunk.content);
+                        if role == MessageRole::Agent {
+                            streamed_chars = text.chars().count() as u64;
+                        }
+                        msg.text.push_str(&text);
                     }
                 }
                 self.touch();
@@ -499,7 +584,7 @@ impl Conversation {
                         i
                     }
                 };
-                let text = content_text(&chunk.content);
+                let text = content_text_cow(&chunk.content);
                 if !text.is_empty()
                     && let Some(TranscriptEntry::Compaction(entry)) = self.entries.get_mut(idx)
                 {
@@ -509,6 +594,7 @@ impl Conversation {
             }
             _ => {}
         }
+        streamed_chars
     }
 }
 
@@ -554,5 +640,88 @@ mod tests {
             TranscriptEntry::Message(m) => assert_eq!(m.text, "answer"),
             _ => panic!("expected reply"),
         }
+    }
+
+    #[test]
+    fn tool_step_cache_reuses_arc_and_invalidates_on_upsert_and_finish() {
+        use agent_client_protocol::schema::v1::{
+            ToolCallId, ToolCallUpdateFields,
+        };
+        use std::path::Path;
+
+        let cwd = Path::new("/tmp/workspace");
+        let mut conv = Conversation::new();
+        let idx = conv.upsert_tool(
+            ToolCallUpdate::new(
+                ToolCallId::new("tc-1"),
+                ToolCallUpdateFields::new()
+                    .name("read_file")
+                    .title("Initial")
+                    .status(ToolCallStatus::InProgress),
+            ),
+            100,
+        );
+        let first = match &conv.entries[idx] {
+            TranscriptEntry::Tool(step) => step.cached_render(cwd),
+            _ => panic!("expected tool"),
+        };
+        let second = match &conv.entries[idx] {
+            TranscriptEntry::Tool(step) => step.cached_render(cwd),
+            _ => panic!("expected tool"),
+        };
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.summary.title, "Initial");
+
+        // Upsert invalidates cached render.
+        conv.upsert_tool(
+            ToolCallUpdate::new(
+                ToolCallId::new("tc-1"),
+                ToolCallUpdateFields::new().title("Updated"),
+            ),
+            200,
+        );
+        let third = match &conv.entries[idx] {
+            TranscriptEntry::Tool(step) => step.cached_render(cwd),
+            _ => panic!("expected tool"),
+        };
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert_eq!(third.summary.title, "Updated");
+
+        // finish_turn invalidates active tools.
+        conv.finish_turn(300, false);
+        let fourth = match &conv.entries[idx] {
+            TranscriptEntry::Tool(step) => step.cached_render(cwd),
+            _ => panic!("expected tool"),
+        };
+        assert!(!Arc::ptr_eq(&third, &fourth));
+    }
+
+    #[test]
+    fn update_with_lazy_time_only_formats_on_new_message_and_counts_chars() {
+        let mut conv = Conversation::new();
+        let mut calls = 0usize;
+        let c1 = conv.update_with_lazy_time(
+            &SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("hello "),
+            ))),
+            100,
+            || {
+                calls += 1;
+                Some("12:00".to_string())
+            },
+        );
+        let c2 = conv.update_with_lazy_time(
+            &SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("世界"),
+            ))),
+            150,
+            || {
+                calls += 1;
+                Some("12:01".to_string())
+            },
+        );
+        assert_eq!(c1, 6);
+        assert_eq!(c2, 2);
+        assert_eq!(calls, 1);
     }
 }

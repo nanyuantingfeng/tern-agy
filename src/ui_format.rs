@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
 
 use agent_client_protocol::schema::v1::{
     PlanEntryStatus, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind, UsageUpdate,
@@ -8,10 +10,11 @@ use tern_sdk::ui::Hunk;
 
 use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone, Utc};
 use regex::Regex;
-use std::sync::LazyLock;
 
 use crate::context_budget::format_compact_tokens;
-use crate::model::{AgentPlan, MessageRole, ToolStep, TranscriptEntry, content_text};
+use crate::model::{
+    AgentPlan, MessageRole, ToolStep, TranscriptEntry, content_text, content_text_cow,
+};
 use crate::reports::QuotaRow;
 
 const MAX_LCS_CELLS: usize = 250_000;
@@ -21,6 +24,25 @@ pub struct DiffResult {
     pub hunks: Vec<Hunk>,
     pub added: usize,
     pub removed: usize,
+}
+
+#[derive(Debug)]
+pub struct CachedToolDiff {
+    pub content_idx: usize,
+    pub rel_path: String,
+    pub added: usize,
+    pub removed: usize,
+    pub hunks: Arc<Vec<Hunk>>,
+}
+
+#[derive(Debug)]
+pub struct CachedToolRender {
+    pub cwd: PathBuf,
+    pub summary: ToolSummary,
+    pub diffs: Vec<CachedToolDiff>,
+    pub body_previews: Vec<String>,
+    pub fallback_raw_input_json: Option<String>,
+    pub call: Arc<ToolCallUpdate>,
 }
 
 #[derive(Debug, Clone)]
@@ -893,6 +915,32 @@ fn resolve_tool_title_and_intent(
 }
 
 pub fn summarize_tool_call(call: &ToolCallUpdate, cwd: &Path) -> ToolSummary {
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut has_diff = false;
+    if let Some(contents) = &call.fields.content {
+        for item in contents {
+            if let ToolCallContent::Diff(diff) = item {
+                has_diff = true;
+                let (a, r) = count_diff_lines(
+                    diff.old_text.as_deref().unwrap_or(""),
+                    &diff.new_text,
+                );
+                added += a;
+                removed += r;
+            }
+        }
+    }
+    summarize_tool_call_with_diff(call, cwd, has_diff, added, removed)
+}
+
+fn summarize_tool_call_with_diff(
+    call: &ToolCallUpdate,
+    cwd: &Path,
+    has_diff: bool,
+    added: usize,
+    removed: usize,
+) -> ToolSummary {
     let name = normalize_tool_name(call);
     let raw_input_obj = call.fields.raw_input.as_ref().and_then(|v| v.as_object());
     let raw_output_obj = call.fields.raw_output.as_ref().and_then(|v| v.as_object());
@@ -939,22 +987,6 @@ pub fn summarize_tool_call(call: &ToolCallUpdate, cwd: &Path) -> ToolSummary {
         (None, None, None, None)
     };
 
-    let mut added = 0usize;
-    let mut removed = 0usize;
-    let mut has_diff = false;
-    if let Some(contents) = &call.fields.content {
-        for item in contents {
-            if let ToolCallContent::Diff(diff) = item {
-                has_diff = true;
-                let (a, r) = count_diff_lines(
-                    diff.old_text.as_deref().unwrap_or(""),
-                    &diff.new_text,
-                );
-                added += a;
-                removed += r;
-            }
-        }
-    }
     let diff_meta = if has_diff && (added > 0 || removed > 0) {
         Some(format!("+{added} \u{2212}{removed}"))
     } else {
@@ -982,6 +1014,89 @@ pub fn summarize_tool_call(call: &ToolCallUpdate, cwd: &Path) -> ToolSummary {
         full_command,
         diff_meta,
         exit_code,
+    }
+}
+
+pub fn build_cached_tool_render(step: &ToolStep, cwd: &Path) -> CachedToolRender {
+    let mut diffs = Vec::new();
+    let mut total_added = 0usize;
+    let mut total_removed = 0usize;
+    let mut has_diff = false;
+
+    if let Some(contents) = &step.call.fields.content {
+        for (idx, item) in contents.iter().enumerate() {
+            if let ToolCallContent::Diff(d) = item {
+                has_diff = true;
+                let rel_path = format_path_label(&d.path.to_string_lossy(), cwd);
+                let result = build_unified_diff_hunks(
+                    d.old_text.as_deref().unwrap_or(""),
+                    &d.new_text,
+                    3,
+                );
+                total_added += result.added;
+                total_removed += result.removed;
+                if !result.hunks.is_empty() {
+                    diffs.push(CachedToolDiff {
+                        content_idx: idx,
+                        rel_path,
+                        added: result.added,
+                        removed: result.removed,
+                        hunks: Arc::new(result.hunks),
+                    });
+                }
+            }
+        }
+    }
+
+    let summary = summarize_tool_call_with_diff(
+        &step.call,
+        cwd,
+        has_diff,
+        total_added,
+        total_removed,
+    );
+
+    let body_previews: Vec<String> = format_tool_body_text(step)
+        .into_iter()
+        .map(|text| {
+            let mut lines = text.lines();
+            let first_16: Vec<&str> = lines.by_ref().take(16).collect();
+            let extra = lines.count();
+            if extra > 0 {
+                format!("{}\n... ({extra} more lines)", first_16.join("\n"))
+            } else {
+                text
+            }
+        })
+        .collect();
+
+    let command_shown_in_header = summary
+        .full_command
+        .as_deref()
+        .is_some_and(|cmd| !cmd.contains('\n') && summary.target.as_deref() == Some(cmd.trim()));
+    let has_command_body = summary.full_command.is_some() && !command_shown_in_header;
+
+    let fallback_raw_input_json = if !has_command_body
+        && diffs.is_empty()
+        && body_previews.is_empty()
+        && !command_shown_in_header
+    {
+        step.call
+            .fields
+            .raw_input
+            .as_ref()
+            .and_then(|raw_in| serde_json::to_string_pretty(raw_in).ok())
+    } else {
+        None
+    };
+
+    CachedToolRender {
+        cwd: cwd.to_path_buf(),
+        summary,
+        diffs,
+        body_previews,
+        fallback_raw_input_json,
+        call: Arc::new(step.call.clone()),
     }
 }
 
@@ -1126,68 +1241,133 @@ pub struct TranscriptFindMatch {
     pub snippet: String,
 }
 
+fn find_ascii_case_insensitive(haystack: &str, lower_needle: &str) -> Option<usize> {
+    let n = lower_needle.as_bytes();
+    let h = haystack.as_bytes();
+    if n.is_empty() {
+        return Some(0);
+    }
+    if n.len() > h.len() {
+        return None;
+    }
+    let first_lower = n[0];
+    let first_upper = first_lower.to_ascii_uppercase();
+    let last_start = h.len() - n.len();
+    let mut i = 0;
+    while i <= last_start {
+        let b = h[i];
+        if (b == first_lower || b == first_upper)
+            && h[i + 1..i + n.len()]
+                .iter()
+                .zip(&n[1..])
+                .all(|(&hb, &nb)| hb.to_ascii_lowercase() == nb)
+            && haystack.is_char_boundary(i)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn build_find_snippet(haystack: &str, pos: usize) -> String {
+    let start = haystack[..pos]
+        .char_indices()
+        .rev()
+        .nth(24)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    compact_single_line(&haystack[start..], 96)
+}
+
 pub fn search_transcript(
     entries: &[TranscriptEntry],
     query: &str,
     limit: usize,
 ) -> Vec<TranscriptFindMatch> {
     let needle = query.trim().to_ascii_lowercase();
-    if needle.is_empty() {
+    if needle.is_empty() || limit == 0 {
         return Vec::new();
     }
     let mut out = Vec::new();
     for entry in entries {
-        let (kind_label, haystack) = match entry {
-            TranscriptEntry::Message(m) => (
-                if m.role == MessageRole::User {
-                    "You"
-                } else {
-                    "Antigravity"
-                },
-                m.text.clone(),
-            ),
-            TranscriptEntry::Thought(t) => ("Thought", t.text.clone()),
+        let matched: Option<(&'static str, String)> = match entry {
+            TranscriptEntry::Message(m) => {
+                find_ascii_case_insensitive(&m.text, &needle).map(|pos| {
+                    let kind = if m.role == MessageRole::User {
+                        "You"
+                    } else {
+                        "Antigravity"
+                    };
+                    (kind, build_find_snippet(&m.text, pos))
+                })
+            }
+            TranscriptEntry::Thought(t) => find_ascii_case_insensitive(&t.text, &needle)
+                .map(|pos| ("Thought", build_find_snippet(&t.text, pos))),
+            TranscriptEntry::Notice(n) => find_ascii_case_insensitive(&n.text, &needle)
+                .map(|pos| ("Notice", build_find_snippet(&n.text, pos))),
+            TranscriptEntry::Compaction(c) => find_ascii_case_insensitive(&c.text, &needle)
+                .map(|pos| ("Compaction", build_find_snippet(&c.text, pos))),
+            TranscriptEntry::Plan(p) => {
+                let mut found = None;
+                for item in &p.entries {
+                    if let Some(pos) = find_ascii_case_insensitive(&item.content, &needle) {
+                        found = Some(("Plan", build_find_snippet(&item.content, pos)));
+                        break;
+                    }
+                }
+                if found.is_none() && p.entries.len() > 1 {
+                    let joined = p
+                        .entries
+                        .iter()
+                        .map(|e| e.content.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    found = find_ascii_case_insensitive(&joined, &needle)
+                        .map(|pos| ("Plan", build_find_snippet(&joined, pos)));
+                }
+                found
+            }
             TranscriptEntry::Tool(step) => {
-                let mut text = step.call.fields.title.clone().unwrap_or_default();
-                if let Some(contents) = &step.call.fields.content {
+                let mut found: Option<String> = None;
+                if let Some(title) = step.call.fields.title.as_deref()
+                    && let Some(pos) = find_ascii_case_insensitive(title, &needle)
+                {
+                    found = Some(build_find_snippet(title, pos));
+                }
+                if found.is_none()
+                    && let Some(contents) = &step.call.fields.content
+                {
                     for c in contents {
                         match c {
                             ToolCallContent::Content(block) => {
-                                text.push('\n');
-                                text.push_str(&content_text(&block.content));
+                                let text: Cow<'_, str> = content_text_cow(&block.content);
+                                if let Some(pos) = find_ascii_case_insensitive(&text, &needle) {
+                                    found = Some(build_find_snippet(&text, pos));
+                                    break;
+                                }
                             }
                             ToolCallContent::Diff(d) => {
-                                text.push('\n');
-                                text.push_str(&d.path.to_string_lossy());
-                                text.push('\n');
-                                text.push_str(&d.new_text);
+                                let path_str = d.path.to_string_lossy();
+                                if let Some(pos) = find_ascii_case_insensitive(&path_str, &needle) {
+                                    found = Some(build_find_snippet(&path_str, pos));
+                                    break;
+                                }
+                                if let Some(pos) =
+                                    find_ascii_case_insensitive(&d.new_text, &needle)
+                                {
+                                    found = Some(build_find_snippet(&d.new_text, pos));
+                                    break;
+                                }
                             }
                             _ => {}
                         }
                     }
                 }
-                ("Tool", text)
+                found.map(|snippet| ("Tool", snippet))
             }
-            TranscriptEntry::Notice(n) => ("Notice", n.text.clone()),
-            TranscriptEntry::Compaction(c) => ("Compaction", c.text.clone()),
-            TranscriptEntry::Plan(p) => (
-                "Plan",
-                p.entries
-                    .iter()
-                    .map(|e| e.content.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · "),
-            ),
         };
-        let lower = haystack.to_ascii_lowercase();
-        if let Some(pos) = lower.find(&needle) {
-            let start = haystack[..pos]
-                .char_indices()
-                .rev()
-                .nth(24)
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            let snippet = compact_single_line(&haystack[start..], 96);
+        if let Some((kind_label, snippet)) = matched {
             out.push(TranscriptFindMatch {
                 entry_id: entry.id().to_string(),
                 kind_label,
@@ -1442,5 +1622,48 @@ mod tests {
         let s_desc = summarize_tool_call(&desc_call, cwd);
         assert_eq!(s_desc.title, "Check automation runtime info");
         assert_eq!(s_desc.intent.as_deref(), Some("Check automation runtime info"));
+    }
+
+    #[test]
+    fn search_transcript_matches_case_insensitively_across_unicode_and_tools() {
+        use crate::model::{ChatMessage, ToolStepCache};
+        use agent_client_protocol::schema::v1::{
+            Diff, ToolCallId, ToolCallUpdateFields,
+        };
+
+        let entries = vec![
+            TranscriptEntry::Message(ChatMessage {
+                id: "m1".into(),
+                role: MessageRole::User,
+                message_id: None,
+                text: "你好 MemoryLeakDetector in Rust".into(),
+                time: None,
+                images: Vec::new(),
+            }),
+            TranscriptEntry::Tool(Box::new(ToolStep {
+                id: "t1".into(),
+                call: ToolCallUpdate::new(
+                    ToolCallId::new("tc-1"),
+                    ToolCallUpdateFields::new()
+                        .title("Edit file")
+                        .content(vec![ToolCallContent::Diff(
+                            Diff::new("src/App.rs", "fn FixMemoryLeak() {}\n")
+                                .old_text("fn old() {}\n"),
+                        )]),
+                ),
+                approved: None,
+                started_at: None,
+                ended_at: None,
+                cache: ToolStepCache::default(),
+            })),
+        ];
+
+        let hits = search_transcript(&entries, "memoryleak", 10);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].entry_id, "m1");
+        assert_eq!(hits[0].kind_label, "You");
+        assert_eq!(hits[1].entry_id, "t1");
+        assert_eq!(hits[1].kind_label, "Tool");
+        assert!(hits[1].snippet.contains("FixMemoryLeak"));
     }
 }

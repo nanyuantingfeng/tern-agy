@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::io::Cursor;
 use std::path::{Component, Path, PathBuf};
@@ -9,6 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use image::ImageEncoder as _;
 use image::codecs::png::PngEncoder;
+use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 
 use crate::draft::{Draft, byte_to_utf16, utf16_to_byte};
@@ -666,8 +668,11 @@ fn find_inline_token_ranges(text: &str, needle: &str) -> Vec<(usize, usize)> {
     if text.is_empty() || needle.is_empty() {
         return Vec::new();
     }
+    let needle_utf16_len = needle.encode_utf16().count();
     let mut ranges = Vec::new();
     let mut pos = 0;
+    let mut last_byte = 0;
+    let mut last_utf16 = 0;
     while pos < text.len() {
         let Some(rel) = text[pos..].find(needle) else {
             break;
@@ -682,7 +687,11 @@ fn find_inline_token_ranges(text: &str, needle: &str) -> Vec<(usize, usize)> {
             c.is_whitespace() || matches!(c, ')' | ',' | '.' | ':' | ';' | '!' | '?' | '\n')
         });
         if boundary_before && boundary_after {
-            ranges.push((byte_to_utf16(text, idx), byte_to_utf16(text, end)));
+            last_utf16 += text[last_byte..idx].encode_utf16().count();
+            let end_utf16 = last_utf16 + needle_utf16_len;
+            ranges.push((last_utf16, end_utf16));
+            last_byte = end;
+            last_utf16 = end_utf16;
         }
         pos = end;
     }
@@ -860,12 +869,14 @@ fn add_ancestor_dirs(
     }
 }
 
-fn compact_search_key(value: &str) -> String {
-    value
-        .to_lowercase()
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
-        .collect()
+fn compact_search_key_from_lower(lower_value: &str) -> String {
+    let mut out = String::with_capacity(lower_value.len());
+    for c in lower_value.chars() {
+        if !c.is_whitespace() && c != '_' && c != '-' {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn is_ordered_subsequence(haystack: &str, needle: &str) -> bool {
@@ -885,27 +896,68 @@ fn is_ordered_subsequence(haystack: &str, needle: &str) -> bool {
     false
 }
 
-fn score_entry_path(entry_path: &str, raw_needle: &str) -> Option<u8> {
-    let needle = raw_needle
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .to_lowercase();
-    let clean_needle = trim_trailing_slash(&needle);
-    let normalized_path = entry_path.replace('\\', "/");
-    let clean_path = trim_trailing_slash(&normalized_path);
-    let lower = normalized_path.to_lowercase();
-    let clean_lower = clean_path.to_lowercase();
-    let base = Path::new(clean_path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(clean_path)
-        .to_lowercase();
+struct PreparedNeedle {
+    needle: String,
+    clean_len: usize,
+    ends_with_slash: bool,
+    compact_needle: String,
+    tokens: Vec<String>,
+}
 
-    if needle.ends_with('/') {
-        if lower == needle {
+impl PreparedNeedle {
+    fn new(raw_needle: &str) -> Self {
+        let needle = raw_needle
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_lowercase();
+        let clean = trim_trailing_slash(&needle);
+        let clean_len = clean.len();
+        let ends_with_slash = needle.ends_with('/');
+        let compact_needle = compact_search_key_from_lower(clean);
+        let tokens = clean
+            .split(|c: char| c.is_whitespace() || matches!(c, '/' | '_' | '-'))
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        Self {
+            needle,
+            clean_len,
+            ends_with_slash,
+            compact_needle,
+            tokens,
+        }
+    }
+
+    fn clean_needle(&self) -> &str {
+        &self.needle[..self.clean_len]
+    }
+}
+
+fn to_lowercase_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(s.to_lowercase())
+    }
+}
+
+fn score_entry_path(entry_path: &str, prepared: &PreparedNeedle) -> Option<u8> {
+    let normalized_path: Cow<'_, str> = if entry_path.contains('\\') {
+        Cow::Owned(entry_path.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(entry_path)
+    };
+    let lower = to_lowercase_cow(&normalized_path);
+    let clean_lower = trim_trailing_slash(&lower);
+    let base = clean_lower.rsplit('/').next().unwrap_or(clean_lower);
+    let needle = prepared.needle.as_str();
+    let clean_needle = prepared.clean_needle();
+
+    if prepared.ends_with_slash {
+        if lower.as_ref() == needle {
             return Some(0);
         }
-        if let Some(rest_raw) = lower.strip_prefix(&needle) {
+        if let Some(rest_raw) = lower.strip_prefix(needle) {
             let rest = trim_trailing_slash(rest_raw);
             if !rest.contains('/') {
                 return Some(if normalized_path.ends_with('/') { 1 } else { 2 });
@@ -915,49 +967,60 @@ fn score_entry_path(entry_path: &str, raw_needle: &str) -> Option<u8> {
         return None;
     }
 
-    if base == clean_needle || clean_lower == clean_needle || lower == needle {
+    if base == clean_needle || clean_lower == clean_needle || lower.as_ref() == needle {
         return Some(0);
     }
     if base.starts_with(clean_needle) {
         return Some(1);
     }
-    if lower.starts_with(&needle) {
+    if lower.starts_with(needle) {
         return Some(2);
     }
     if base.contains(clean_needle) {
         return Some(3);
     }
-    if lower.contains(&needle) {
+    if lower.contains(needle) {
         return Some(4);
     }
 
-    let compact_needle = compact_search_key(clean_needle);
+    let compact_needle = prepared.compact_needle.as_str();
+    let mut compact_base: Option<String> = None;
+    let mut compact_clean: Option<String> = None;
     if compact_needle.len() >= 2 {
-        if compact_search_key(&base).contains(&compact_needle) {
+        let cb = compact_search_key_from_lower(base);
+        if cb.contains(compact_needle) {
             return Some(5);
         }
-        if compact_search_key(&clean_lower).contains(&compact_needle) {
+        compact_base = Some(cb);
+        let cc = compact_search_key_from_lower(clean_lower);
+        if cc.contains(compact_needle) {
             return Some(6);
         }
+        compact_clean = Some(cc);
     }
 
-    let tokens: Vec<&str> = clean_needle
-        .split(|c: char| c.is_whitespace() || matches!(c, '/' | '_' | '-'))
-        .filter(|s| !s.is_empty())
-        .collect();
-    if tokens.len() > 1 && tokens.iter().all(|tok| lower.contains(tok)) {
-        return Some(if tokens.iter().all(|tok| base.contains(tok)) {
-            5
-        } else {
-            7
-        });
+    if prepared.tokens.len() > 1
+        && prepared
+            .tokens
+            .iter()
+            .all(|tok| lower.contains(tok.as_str()))
+    {
+        return Some(
+            if prepared.tokens.iter().all(|tok| base.contains(tok.as_str())) {
+                5
+            } else {
+                7
+            },
+        );
     }
 
     if compact_needle.len() >= 2 {
-        if is_ordered_subsequence(&compact_search_key(&base), &compact_needle) {
+        let cb = compact_base.as_deref().unwrap_or("");
+        if is_ordered_subsequence(cb, compact_needle) {
             return Some(8);
         }
-        if is_ordered_subsequence(&compact_search_key(&clean_lower), &compact_needle) {
+        let cc = compact_clean.as_deref().unwrap_or("");
+        if is_ordered_subsequence(cc, compact_needle) {
             return Some(9);
         }
     }
@@ -969,31 +1032,43 @@ pub fn filter_workspace_entries(
     query: &str,
     limit: usize,
 ) -> Vec<WorkspaceEntry> {
-    let needle = query.trim().to_lowercase();
+    if limit == 0 || entries.is_empty() {
+        return Vec::new();
+    }
+    let needle = query.trim();
     if needle.is_empty() {
-        let mut sorted = entries.to_vec();
-        sorted.sort_by(|a, b| {
+        let mut refs: Vec<&WorkspaceEntry> = entries.iter().collect();
+        let cmp = |a: &&WorkspaceEntry, b: &&WorkspaceEntry| {
             a.ignored
                 .cmp(&b.ignored)
                 .then_with(|| a.path.len().cmp(&b.path.len()))
                 .then_with(|| a.path.cmp(&b.path))
-        });
-        sorted.truncate(limit);
-        return sorted;
+        };
+        if refs.len() > limit {
+            refs.select_nth_unstable_by(limit, cmp);
+            refs.truncate(limit);
+        }
+        refs.sort_by(cmp);
+        return refs.into_iter().cloned().collect();
     }
+    let prepared = PreparedNeedle::new(needle);
     let mut scored: Vec<(&WorkspaceEntry, u8)> = entries
         .iter()
-        .filter_map(|entry| score_entry_path(&entry.path, &needle).map(|s| (entry, s)))
+        .filter_map(|entry| score_entry_path(&entry.path, &prepared).map(|s| (entry, s)))
         .collect();
-    scored.sort_by(|(a, sa), (b, sb)| {
+    let cmp = |(a, sa): &(&WorkspaceEntry, u8), (b, sb): &(&WorkspaceEntry, u8)| {
         sa.cmp(sb)
             .then_with(|| a.ignored.cmp(&b.ignored))
             .then_with(|| a.path.len().cmp(&b.path.len()))
             .then_with(|| a.path.cmp(&b.path))
-    });
+    };
+    if scored.len() > limit {
+        scored.select_nth_unstable_by(limit, cmp);
+        scored.truncate(limit);
+    }
+    scored.sort_by(cmp);
     scored
         .into_iter()
-        .take(limit)
         .map(|(entry, _)| entry.clone())
         .collect()
 }
@@ -1445,7 +1520,13 @@ pub async fn read_workspace_text_preview(
     if !meta.is_file() {
         return Err(format!("Not a file: {file_path}"));
     }
-    let buf = tokio::fs::read(&abs)
+    let file = tokio::fs::File::open(&abs)
+        .await
+        .map_err(|err| format!("Could not read {file_path}: {err}"))?;
+    let cap = max_bytes.saturating_add(1);
+    let mut buf = Vec::with_capacity(cap.min(64 * 1024 + 1));
+    file.take(cap as u64)
+        .read_to_end(&mut buf)
         .await
         .map_err(|err| format!("Could not read {file_path}: {err}"))?;
     let truncated = buf.len() > max_bytes;
@@ -1639,5 +1720,84 @@ mod tests {
         assert!(img.apply_annotation(&serde_json::json!({"mime": "text/plain", "data": "AA=="})).is_none());
         assert!(img.apply_annotation(&serde_json::json!({"mime": "image/png", "data": "not base64!!!"})).is_none());
         assert_eq!(img.mime_type, "image/jpeg");
+    }
+
+    #[tokio::test]
+    async fn read_workspace_text_preview_bounds_read_to_max_bytes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "agyx-preview-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        tokio::fs::create_dir_all(&tmp).await.unwrap();
+        let file_path = tmp.join("large.log");
+        let content = "0123456789abcdef".repeat(1024); // 16 KiB
+        tokio::fs::write(&file_path, &content).await.unwrap();
+
+        let preview = read_workspace_text_preview(&tmp, "large.log", 64)
+            .await
+            .unwrap();
+        assert!(preview.truncated);
+        assert_eq!(preview.text.len(), 64);
+        assert_eq!(preview.text, &content[..64]);
+
+        let exact = read_workspace_text_preview(&tmp, "large.log", content.len())
+            .await
+            .unwrap();
+        assert!(!exact.truncated);
+        assert_eq!(exact.text.len(), content.len());
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    #[test]
+    fn find_inline_token_ranges_matches_utf16_with_surrogate_pairs() {
+        let text = "😀 @src/main.rs and 🚀 @src/main.rs!";
+        let ranges = find_inline_token_ranges(text, "@src/main.rs");
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(ranges[0], (3, 15));
+        assert_eq!(ranges[1], (23, 35));
+    }
+
+    #[test]
+    fn filter_workspace_entries_preserves_ranking_and_limit() {
+        let entries = vec![
+            WorkspaceEntry {
+                path: "src/ui_format.rs".into(),
+                kind: WorkspaceEntryKind::File,
+                ignored: false,
+            },
+            WorkspaceEntry {
+                path: "src/ui/mod.rs".into(),
+                kind: WorkspaceEntryKind::File,
+                ignored: false,
+            },
+            WorkspaceEntry {
+                path: "src/".into(),
+                kind: WorkspaceEntryKind::Dir,
+                ignored: false,
+            },
+            WorkspaceEntry {
+                path: "target/ui_format.rs".into(),
+                kind: WorkspaceEntryKind::File,
+                ignored: true,
+            },
+        ];
+        // Empty query puts non-ignored shortest paths first and respects limit.
+        let empty = filter_workspace_entries(&entries, "", 2);
+        assert_eq!(empty.len(), 2);
+        assert_eq!(empty[0].path, "src/");
+
+        // Compact query matches underscore-separated basename.
+        let compact = filter_workspace_entries(&entries, "uiformat", 4);
+        assert_eq!(compact[0].path, "src/ui_format.rs");
+
+        // Slash query lists directory children.
+        let slash = filter_workspace_entries(&entries, "src/", 4);
+        assert_eq!(slash[0].path, "src/");
+        assert!(slash.iter().any(|e| e.path == "src/ui_format.rs"));
     }
 }

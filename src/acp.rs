@@ -187,9 +187,37 @@ enum AcpCommand {
     },
 }
 
+/// RAII guard that aborts a spawned cancellation-watcher task when the pending request
+/// is answered, cancelled, or dropped, preventing leaked Tokio tasks.
+struct CancelWatcher(Option<tokio::task::AbortHandle>);
+
+impl CancelWatcher {
+    fn new(handle: tokio::task::AbortHandle) -> Self {
+        Self(Some(handle))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CancelWatcher {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 struct PendingPermission {
     allowed: HashSet<String>,
     responder: Responder<RequestPermissionResponse>,
+    cancel_watcher: Option<CancelWatcher>,
+}
+
+struct PendingElicitation {
+    responder: Responder<CreateElicitationResponse>,
+    cancel_watcher: Option<CancelWatcher>,
 }
 
 struct PendingSession {
@@ -205,7 +233,7 @@ struct SharedClientState {
     authentication: AgentAuthentication,
     pending_session: Option<PendingSession>,
     permissions: HashMap<String, PendingPermission>,
-    elicitations: HashMap<String, Responder<CreateElicitationResponse>>,
+    elicitations: HashMap<String, PendingElicitation>,
     active_prompt: bool,
     lifecycle_mutation: bool,
     config_mutation: bool,
@@ -256,8 +284,10 @@ impl SharedClientState {
 
     fn cancel_all_elicitations(&mut self) -> Vec<String> {
         let mut closed = Vec::new();
-        for (id, responder) in self.elicitations.drain() {
-            let _ = responder.respond(CreateElicitationResponse::new(ElicitationAction::Cancel));
+        for (id, pending) in self.elicitations.drain() {
+            let _ = pending
+                .responder
+                .respond(CreateElicitationResponse::new(ElicitationAction::Cancel));
             closed.push(id);
         }
         closed
@@ -373,8 +403,8 @@ impl AcpHandle {
             let mut st = self.shared.lock().unwrap();
             st.elicitations.remove(request_id)
         };
-        if let Some(responder) = pending {
-            let _ = responder.respond(
+        if let Some(pending) = pending {
+            let _ = pending.responder.respond(
                 response
                     .unwrap_or_else(|| CreateElicitationResponse::new(ElicitationAction::Cancel)),
             );
@@ -776,8 +806,14 @@ async fn run_connection_task(
                     .collect();
                 {
                     let mut st = perm_shared.lock().unwrap();
-                    st.permissions
-                        .insert(id.clone(), PendingPermission { allowed, responder });
+                    st.permissions.insert(
+                        id.clone(),
+                        PendingPermission {
+                            allowed,
+                            responder,
+                            cancel_watcher: None,
+                        },
+                    );
                 }
                 let _ = perm_tx.send(AcpEvent::Permission(PermissionPromptEvent {
                     id: id.clone(),
@@ -789,22 +825,34 @@ async fn run_connection_task(
                 let cancel_shared = Arc::clone(&perm_shared);
                 let cancel_tx = perm_tx.clone();
                 let cancel_wake = Arc::clone(&perm_wake);
-                tokio::spawn(async move {
+                let watch_id = id.clone();
+                let watcher = tokio::spawn(async move {
                     cancellation.cancelled().await;
                     let removed = {
                         let mut st = cancel_shared.lock().unwrap();
-                        st.permissions.remove(&id)
+                        st.permissions.remove(&watch_id)
                     };
-                    if let Some(pending) = removed {
+                    if let Some(mut pending) = removed {
+                        if let Some(w) = pending.cancel_watcher.as_mut() {
+                            w.disarm();
+                        }
                         let _ = pending
                             .responder
                             .respond(RequestPermissionResponse::new(
                                 RequestPermissionOutcome::Cancelled,
                             ));
-                        let _ = cancel_tx.send(AcpEvent::PermissionClosed(id));
+                        let _ = cancel_tx.send(AcpEvent::PermissionClosed(watch_id));
                         (cancel_wake)();
                     }
                 });
+                {
+                    let mut st = perm_shared.lock().unwrap();
+                    if let Some(entry) = st.permissions.get_mut(&id) {
+                        entry.cancel_watcher = Some(CancelWatcher::new(watcher.abort_handle()));
+                    } else {
+                        watcher.abort();
+                    }
+                }
                 Ok(())
             },
             agent_client_protocol::on_receive_request!(),
@@ -839,7 +887,13 @@ async fn run_connection_task(
                 let id = format!("elicit-{}", NEXT_PROMPT_ID.fetch_add(1, Ordering::Relaxed));
                 {
                     let mut st = elicit_shared.lock().unwrap();
-                    st.elicitations.insert(id.clone(), responder);
+                    st.elicitations.insert(
+                        id.clone(),
+                        PendingElicitation {
+                            responder,
+                            cancel_watcher: None,
+                        },
+                    );
                 }
                 let _ = elicit_tx.send(AcpEvent::Elicitation(ElicitationPromptEvent {
                     id: id.clone(),
@@ -850,20 +904,32 @@ async fn run_connection_task(
                 let cancel_shared = Arc::clone(&elicit_shared);
                 let cancel_tx = elicit_tx.clone();
                 let cancel_wake = Arc::clone(&elicit_wake);
-                tokio::spawn(async move {
+                let watch_id = id.clone();
+                let watcher = tokio::spawn(async move {
                     cancellation.cancelled().await;
                     let removed = {
                         let mut st = cancel_shared.lock().unwrap();
-                        st.elicitations.remove(&id)
+                        st.elicitations.remove(&watch_id)
                     };
-                    if let Some(responder) = removed {
-                        let _ = responder.respond(CreateElicitationResponse::new(
-                            ElicitationAction::Cancel,
-                        ));
-                        let _ = cancel_tx.send(AcpEvent::ElicitationClosed(id));
+                    if let Some(mut pending) = removed {
+                        if let Some(w) = pending.cancel_watcher.as_mut() {
+                            w.disarm();
+                        }
+                        let _ = pending
+                            .responder
+                            .respond(CreateElicitationResponse::new(ElicitationAction::Cancel));
+                        let _ = cancel_tx.send(AcpEvent::ElicitationClosed(watch_id));
                         (cancel_wake)();
                     }
                 });
+                {
+                    let mut st = elicit_shared.lock().unwrap();
+                    if let Some(entry) = st.elicitations.get_mut(&id) {
+                        entry.cancel_watcher = Some(CancelWatcher::new(watcher.abort_handle()));
+                    } else {
+                        watcher.abort();
+                    }
+                }
                 Ok(())
             },
             agent_client_protocol::on_receive_request!(),
@@ -1034,7 +1100,13 @@ async fn run_connection_task(
                             .await;
                         }
                         if let Some(prompt_task) = active_prompt_handle.take() {
-                            let _ = tokio::time::timeout(SHUTDOWN_GRACE, prompt_task).await;
+                            let abort = prompt_task.abort_handle();
+                            if tokio::time::timeout(SHUTDOWN_GRACE, prompt_task)
+                                .await
+                                .is_err()
+                            {
+                                abort.abort();
+                            }
                         }
                         break;
                     }
@@ -1420,6 +1492,10 @@ async fn run_connection_task(
                 }
             }
 
+            if let Some(prompt_task) = active_prompt_handle.take() {
+                prompt_task.abort();
+            }
+
             Ok(())
         })
         .await;
@@ -1705,3 +1781,20 @@ fn kill_process_group(pid: Option<u32>, signal: libc::c_int) {
 
 #[cfg(not(unix))]
 fn kill_process_group(_pid: Option<u32>, _signal: i32) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancel_watcher_aborts_spawned_task_on_drop() {
+        let (_tx, rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = rx.await;
+        });
+        let guard = CancelWatcher::new(task.abort_handle());
+        drop(guard);
+        let res = task.await;
+        assert!(res.is_err() && res.unwrap_err().is_cancelled());
+    }
+}

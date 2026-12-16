@@ -606,6 +606,7 @@ Claude Sonnet      Medium   40%         2099-01-01 02:00 UTC
             approved: None,
             started_at: Some(1_000),
             ended_at: Some(12_700),
+            cache: Default::default(),
         };
         let entries = [TranscriptEntry::Tool(Box::new(step))];
         let state = UiState::new(UserPrefs::default());

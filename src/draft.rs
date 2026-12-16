@@ -302,27 +302,42 @@ pub fn draft_key(draft: &Draft, key: &Key, wrap_width: Option<usize>) -> DraftKe
         };
     }
 
-    let previous = prev_char_u16(&draft.text, draft.cursor);
-    let next = next_char_u16(&draft.text, draft.cursor);
-    let cursor_b = utf16_to_byte(&draft.text, draft.cursor);
-    let line_start_b = draft.text[..cursor_b]
-        .rfind('\n')
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    let line_end_b = draft.text[cursor_b..]
-        .find('\n')
-        .map(|i| cursor_b + i)
-        .unwrap_or(draft.text.len());
-    let start = byte_to_utf16(&draft.text, line_start_b);
-    let end = byte_to_utf16(&draft.text, line_end_b);
-    let total_len = draft.utf16_len();
+    let previous = || prev_char_u16(&draft.text, draft.cursor);
+    let next = || next_char_u16(&draft.text, draft.cursor);
+    let line_start = || {
+        let cursor_b = utf16_to_byte(&draft.text, draft.cursor);
+        let line_start_b = draft.text[..cursor_b]
+            .rfind('\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        byte_to_utf16(&draft.text, line_start_b)
+    };
+    let line_end = || {
+        let cursor_b = utf16_to_byte(&draft.text, draft.cursor);
+        let line_end_b = draft.text[cursor_b..]
+            .find('\n')
+            .map(|i| cursor_b + i)
+            .unwrap_or(draft.text.len());
+        byte_to_utf16(&draft.text, line_end_b)
+    };
+    let total_len = || draft.utf16_len();
 
     let del_back = || DraftKeyResult {
-        draft: replace_utf16(draft, if has_selection { low } else { previous }, high, ""),
+        draft: replace_utf16(
+            draft,
+            if has_selection { low } else { previous() },
+            high,
+            "",
+        ),
         send: false,
     };
     let del_fwd = || DraftKeyResult {
-        draft: replace_utf16(draft, low, if has_selection { high } else { next }, ""),
+        draft: replace_utf16(
+            draft,
+            low,
+            if has_selection { high } else { next() },
+            "",
+        ),
         send: false,
     };
     let del_word_back = || DraftKeyResult {
@@ -354,24 +369,39 @@ pub fn draft_key(draft: &Draft, key: &Key, wrap_width: Option<usize>) -> DraftKe
 
     if key.ctrl && !key.alt && !key.meta {
         return match key.name.as_str() {
-            "a" => move_to(start, key.shift),
-            "e" => move_to(end, key.shift),
-            "b" => move_to(if !key.shift && has_selection { low } else { previous }, key.shift),
-            "f" => move_to(if !key.shift && has_selection { high } else { next }, key.shift),
+            "a" => move_to(line_start(), key.shift),
+            "e" => move_to(line_end(), key.shift),
+            "b" => move_to(
+                if !key.shift && has_selection {
+                    low
+                } else {
+                    previous()
+                },
+                key.shift,
+            ),
+            "f" => move_to(
+                if !key.shift && has_selection {
+                    high
+                } else {
+                    next()
+                },
+                key.shift,
+            ),
             "p" => move_to(move_vertical(&draft.text, draft.cursor, -1, wrap_width), key.shift),
             "n" => move_to(move_vertical(&draft.text, draft.cursor, 1, wrap_width), key.shift),
             "left" => move_to(move_word_left(&draft.text, draft.cursor), key.shift),
             "right" => move_to(move_word_right(&draft.text, draft.cursor), key.shift),
             "home" => move_to(0, key.shift),
-            "end" => move_to(total_len, key.shift),
+            "end" => move_to(total_len(), key.shift),
             "h" => del_back(),
             "d" => del_fwd(),
             "w" | "backspace" => del_word_back(),
             "delete" => del_word_fwd(),
             "k" => {
+                let end = line_end();
                 let to = if has_selection {
                     high
-                } else if draft.cursor == end && end < total_len {
+                } else if draft.cursor == end && end < total_len() {
                     end + 1
                 } else {
                     end
@@ -382,7 +412,12 @@ pub fn draft_key(draft: &Draft, key: &Key, wrap_width: Option<usize>) -> DraftKe
                 }
             }
             "u" => DraftKeyResult {
-                draft: replace_utf16(draft, if has_selection { low } else { start }, high, ""),
+                draft: replace_utf16(
+                    draft,
+                    if has_selection { low } else { line_start() },
+                    high,
+                    "",
+                ),
                 send: false,
             },
             _ => unchanged(),
@@ -401,20 +436,32 @@ pub fn draft_key(draft: &Draft, key: &Key, wrap_width: Option<usize>) -> DraftKe
 
     if key.meta && !key.ctrl && !key.alt {
         return match key.name.as_str() {
-            "a" if total_len > 0 => DraftKeyResult {
-                draft: Draft {
-                    text: draft.text.clone(),
-                    cursor: total_len,
-                    anchor: Some(0),
-                },
-                send: false,
-            },
-            "left" => move_to(start, key.shift),
-            "right" => move_to(end, key.shift),
+            "a" => {
+                let total = total_len();
+                if total > 0 {
+                    DraftKeyResult {
+                        draft: Draft {
+                            text: draft.text.clone(),
+                            cursor: total,
+                            anchor: Some(0),
+                        },
+                        send: false,
+                    }
+                } else {
+                    unchanged()
+                }
+            }
+            "left" => move_to(line_start(), key.shift),
+            "right" => move_to(line_end(), key.shift),
             "up" => move_to(0, key.shift),
-            "down" => move_to(total_len, key.shift),
+            "down" => move_to(total_len(), key.shift),
             "backspace" => DraftKeyResult {
-                draft: replace_utf16(draft, if has_selection { low } else { start }, high, ""),
+                draft: replace_utf16(
+                    draft,
+                    if has_selection { low } else { line_start() },
+                    high,
+                    "",
+                ),
                 send: false,
             },
             _ => unchanged(),
@@ -428,10 +475,24 @@ pub fn draft_key(draft: &Draft, key: &Key, wrap_width: Option<usize>) -> DraftKe
     match key.name.as_str() {
         "backspace" => del_back(),
         "delete" => del_fwd(),
-        "left" => move_to(if !key.shift && has_selection { low } else { previous }, key.shift),
-        "right" => move_to(if !key.shift && has_selection { high } else { next }, key.shift),
-        "home" => move_to(start, key.shift),
-        "end" => move_to(end, key.shift),
+        "left" => move_to(
+            if !key.shift && has_selection {
+                low
+            } else {
+                previous()
+            },
+            key.shift,
+        ),
+        "right" => move_to(
+            if !key.shift && has_selection {
+                high
+            } else {
+                next()
+            },
+            key.shift,
+        ),
+        "home" => move_to(line_start(), key.shift),
+        "end" => move_to(line_end(), key.shift),
         "up" => move_to(move_vertical(&draft.text, draft.cursor, -1, wrap_width), key.shift),
         "down" => move_to(move_vertical(&draft.text, draft.cursor, 1, wrap_width), key.shift),
         _ => match key.typed() {

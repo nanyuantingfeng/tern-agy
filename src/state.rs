@@ -1,3 +1,8 @@
+use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
 use agent_client_protocol::schema::v1::{SessionInfo, ToolCallUpdate};
 use tern_sdk::ui::Hunk;
 
@@ -9,6 +14,7 @@ use crate::prefs::UserPrefs;
 use crate::tern_window::{
     ProgramStatusBlockedKind, ProgramStatusReport, ProgramStatusState,
 };
+use crate::reports::{QuotaRow, parse_quota_report};
 
 #[derive(Debug, Clone)]
 pub struct ToastNotice {
@@ -25,7 +31,7 @@ pub enum InspectTarget {
     },
     Diff {
         path: String,
-        hunks: Vec<Hunk>,
+        hunks: Arc<Vec<Hunk>>,
     },
     Dir {
         preview: DirectoryPreview,
@@ -36,7 +42,7 @@ pub enum InspectTarget {
         name: String,
     },
     Tool {
-        call: Box<ToolCallUpdate>,
+        call: Arc<ToolCallUpdate>,
     },
 }
 
@@ -117,6 +123,7 @@ pub struct UiState {
     // Official /usage report
     pub report_loading: bool,
     pub report_text: String,
+    report_rows_cache: Option<(u64, usize, Option<Vec<QuotaRow>>)>,
 
     // Composer popup & approval cursor
     pub autocomplete_dismissed: bool,
@@ -166,6 +173,7 @@ impl UiState {
             settings_child_panel: false,
             report_loading: false,
             report_text: String::new(),
+            report_rows_cache: None,
             autocomplete_dismissed: false,
             command_selection: 0,
             file_selection: 0,
@@ -175,6 +183,30 @@ impl UiState {
             toast: None,
         }
     }
+
+    pub fn set_report_text(&mut self, text: String) {
+        let hash = hash_str(&text);
+        let len = text.len();
+        let parsed = parse_quota_report(&text);
+        self.report_text = text;
+        self.report_rows_cache = Some((hash, len, parsed));
+    }
+
+    pub fn quota_rows(&self) -> Option<Cow<'_, [QuotaRow]>> {
+        if let Some((cached_hash, cached_len, cached_rows)) = &self.report_rows_cache
+            && *cached_len == self.report_text.len()
+            && *cached_hash == hash_str(&self.report_text)
+        {
+            return cached_rows.as_deref().map(Cow::Borrowed);
+        }
+        parse_quota_report(&self.report_text).map(Cow::Owned)
+    }
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    s.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[derive(Debug, Default)]

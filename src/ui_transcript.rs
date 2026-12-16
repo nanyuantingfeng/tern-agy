@@ -1,5 +1,7 @@
+use std::sync::Arc;
+
 use agent_client_protocol::schema::v1::{
-    CompactionStatus, PlanEntryStatus, ToolCallContent, ToolCallStatus,
+    CompactionStatus, PlanEntryStatus, ToolCallStatus,
 };
 use tern_sdk::spans;
 use tern_sdk::ui::{
@@ -14,9 +16,8 @@ use crate::prefs::{DiffMode as DiffModePref, ToolDisplay as ToolDisplayPref};
 use crate::state::InspectTarget;
 use crate::ui::{Msg, RenderCtx};
 use crate::ui_format::{
-    TranscriptDisplayItem, build_unified_diff_hunks, format_duration_ms, format_path_label,
-    format_tool_body_text, partition_transcript_display_items, summarize_thought_topic,
-    summarize_tool_call,
+    CachedToolRender, TranscriptDisplayItem, format_duration_ms,
+    partition_transcript_display_items, summarize_thought_topic,
 };
 
 pub fn startup_stage_label(stage: Option<ConnectionStage>, fallback_phase: &str) -> String {
@@ -241,8 +242,12 @@ fn render_entry(
                     .tone(Tone::User);
 
                 for (idx, img) in msg.images.iter().enumerate() {
-                    let key = format!("{}:img:{idx}", msg.id);
-                    if let Some(blob_id) = ctx.image_blobs.get(&key) {
+                    let scoped_key = format!("{}:{}:img:{idx}", ctx.active_session_id, msg.id);
+                    let blob_id = ctx
+                        .image_blobs
+                        .get(&scoped_key)
+                        .or_else(|| ctx.image_blobs.get(&format!("{}:img:{idx}", msg.id)));
+                    if let Some(blob_id) = blob_id {
                         card = card.child(
                             ui::image()
                                 .key(format!("img-{idx}"))
@@ -273,8 +278,12 @@ fn render_entry(
                     .gap(Gap::Xs);
 
                 for (idx, img) in msg.images.iter().enumerate() {
-                    let key = format!("{}:img:{idx}", msg.id);
-                    if let Some(blob_id) = ctx.image_blobs.get(&key) {
+                    let scoped_key = format!("{}:{}:img:{idx}", ctx.active_session_id, msg.id);
+                    let blob_id = ctx
+                        .image_blobs
+                        .get(&scoped_key)
+                        .or_else(|| ctx.image_blobs.get(&format!("{}:img:{idx}", msg.id)));
+                    if let Some(blob_id) = blob_id {
                         col = col.child(
                             ui::image()
                                 .key(format!("img-{idx}"))
@@ -471,7 +480,8 @@ fn render_entry(
 }
 
 fn render_tool_step(ctx: &RenderCtx<'_>, step: &ToolStep, recent: bool) -> Node<Msg> {
-    let summary = summarize_tool_call(&step.call, ctx.cwd);
+    let cached = step.cached_render(ctx.cwd);
+    let summary = &cached.summary;
     let status = match step.call.fields.status {
         Some(ToolCallStatus::InProgress) => Status::Running,
         Some(ToolCallStatus::Completed) => Status::Done,
@@ -546,7 +556,7 @@ fn render_tool_step(ctx: &RenderCtx<'_>, step: &ToolStep, recent: bool) -> Node<
         });
     }
 
-    for child in render_tool_body_nodes(step, ctx.cwd, ctx.state.user_prefs.diff_mode) {
+    for child in render_cached_tool_body_nodes(&cached, ctx.state.user_prefs.diff_mode) {
         node = node.child(child);
     }
 
@@ -558,8 +568,16 @@ pub fn render_tool_body_nodes(
     cwd: &std::path::Path,
     diff_mode_pref: DiffModePref,
 ) -> Vec<Node<Msg>> {
+    let cached = step.cached_render(cwd);
+    render_cached_tool_body_nodes(&cached, diff_mode_pref)
+}
+
+pub fn render_cached_tool_body_nodes(
+    cached: &CachedToolRender,
+    diff_mode_pref: DiffModePref,
+) -> Vec<Node<Msg>> {
     let mut children: Vec<Node<Msg>> = Vec::new();
-    let summary = summarize_tool_call(&step.call, cwd);
+    let summary = &cached.summary;
 
     let command_shown_in_header = summary
         .full_command
@@ -583,66 +601,36 @@ pub fn render_tool_body_nodes(
         DiffModePref::Split => DiffMode::Split,
     };
 
-    if let Some(contents) = &step.call.fields.content {
-        for (idx, item) in contents.iter().enumerate() {
-            if let ToolCallContent::Diff(d) = item {
-                let rel_path = format_path_label(&d.path.to_string_lossy(), cwd);
-                let result = build_unified_diff_hunks(
-                    d.old_text.as_deref().unwrap_or(""),
-                    &d.new_text,
-                    3,
-                );
-                if !result.hunks.is_empty() {
-                    let hunks_for_inspect = result.hunks.clone();
-                    children.push(
-                        ui::diff()
-                            .key(format!("diff-{idx}"))
-                            .path(rel_path.clone())
-                            .mode(diff_mode.clone())
-                            .hunks(result.hunks)
-                            .on_click(Msg::InspectTarget {
-                                title: rel_path.clone(),
-                                subtitle: Some(format!(
-                                    "+{} \u{2212}{}",
-                                    result.added, result.removed
-                                )),
-                                target: InspectTarget::Diff {
-                                    path: rel_path,
-                                    hunks: hunks_for_inspect,
-                                },
-                            })
-                            .into(),
-                    );
-                }
-            }
-        }
+    for diff in &cached.diffs {
+        children.push(
+            ui::diff()
+                .key(format!("diff-{}", diff.content_idx))
+                .path(diff.rel_path.clone())
+                .mode(diff_mode.clone())
+                .hunks((*diff.hunks).clone())
+                .on_click(Msg::InspectTarget {
+                    title: diff.rel_path.clone(),
+                    subtitle: Some(format!("+{} \u{2212}{}", diff.added, diff.removed)),
+                    target: InspectTarget::Diff {
+                        path: diff.rel_path.clone(),
+                        hunks: Arc::clone(&diff.hunks),
+                    },
+                })
+                .into(),
+        );
     }
 
-    for (idx, text) in format_tool_body_text(step).into_iter().enumerate() {
-        let lines: Vec<&str> = text.lines().collect();
-        let preview = if lines.len() > 16 {
-            format!(
-                "{}\n... ({} more lines)",
-                lines[..16].join("\n"),
-                lines.len() - 16
-            )
-        } else {
-            text.clone()
-        };
+    for (idx, preview) in cached.body_previews.iter().enumerate() {
         children.push(
-            ui::code(preview)
+            ui::code(preview.clone())
                 .key(format!("out-{idx}"))
                 .wrap(true)
                 .into(),
         );
     }
 
-    if children.is_empty()
-        && !command_shown_in_header
-        && let Some(raw_in) = &step.call.fields.raw_input
-        && let Ok(pretty) = serde_json::to_string_pretty(raw_in)
-    {
-        children.push(ui::code(pretty).lang("json").wrap(true).into());
+    if let Some(pretty) = &cached.fallback_raw_input_json {
+        children.push(ui::code(pretty.clone()).lang("json").wrap(true).into());
     }
 
     // Action row for inspecting or opening in split pane.
@@ -672,7 +660,7 @@ pub fn render_tool_body_nodes(
                 title: summary.title.clone(),
                 subtitle: summary.target.clone(),
                 target: InspectTarget::Tool {
-                    call: Box::new(step.call.clone()),
+                    call: Arc::clone(&cached.call),
                 },
             }),
     );

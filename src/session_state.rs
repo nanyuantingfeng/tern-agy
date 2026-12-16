@@ -109,19 +109,20 @@ impl SessionStateManager {
         &mut self.active_conversation
     }
 
-    pub fn switch_session(&mut self, next_id: String, fresh_conversation: bool) {
+    /// Switch the active session, returning any session IDs evicted from memory.
+    pub fn switch_session(&mut self, next_id: String, fresh_conversation: bool) -> Vec<String> {
         if self.active_session_id.is_empty() {
             self.active_session_id = next_id.clone();
             self.active_state.session_id = next_id.clone();
             self.touch_lru(&next_id);
-            return;
+            return Vec::new();
         }
         if self.active_session_id == next_id {
             if fresh_conversation {
                 self.active_conversation = Conversation::new();
             }
             self.touch_lru(&next_id);
-            return;
+            return Vec::new();
         }
 
         // Save outgoing active state + conversation.
@@ -146,7 +147,7 @@ impl SessionStateManager {
         self.conversations.insert(prev_id.clone(), prev_conv);
         self.touch_lru(&prev_id);
         self.touch_lru(&next_id);
-        self.evict_oldest();
+        self.evict_oldest()
     }
 
     pub fn delete_session(&mut self, session_id: &str) -> bool {
@@ -301,6 +302,63 @@ impl SessionStateManager {
         self.active_state.attached_images.clear();
     }
 
+    /// Take the pending draft text and attachments without cloning the rest of `SessionUiState`,
+    /// resetting the active composer draft/undo/attachment state in place.
+    pub fn take_pending_draft_inputs(
+        &mut self,
+    ) -> (String, Vec<String>, Vec<String>, Vec<LoadedImageAttachment>) {
+        let text = std::mem::take(&mut self.active_state.draft.text);
+        self.active_state.draft = Draft::default();
+        self.active_state.undo_stack.clear();
+        self.active_state.history_index = None;
+        self.active_state.history_stash = None;
+        let files = std::mem::take(&mut self.active_state.attached_files);
+        let dirs = std::mem::take(&mut self.active_state.attached_dirs);
+        let images = std::mem::take(&mut self.active_state.attached_images);
+        (text, files, dirs, images)
+    }
+
+    /// Collect all live image blob keys referenced by the active and cached in-memory sessions.
+    pub fn collect_live_image_blob_keys(&self, out: &mut std::collections::HashSet<String>) {
+        let collect_state = |st: &SessionUiState, out: &mut std::collections::HashSet<String>| {
+            for img in &st.attached_images {
+                out.insert(format!("att:{}", img.path));
+            }
+            for img in &st.last_images {
+                out.insert(format!("att:{}", img.path));
+            }
+            for q in &st.queued_prompts {
+                for img in &q.images {
+                    out.insert(format!("att:{}", img.path));
+                }
+            }
+        };
+        let collect_conv =
+            |sid: &str, conv: &Conversation, out: &mut std::collections::HashSet<String>| {
+                for entry in &conv.entries {
+                    if let TranscriptEntry::Message(m) = entry {
+                        for i in 0..m.images.len() {
+                            out.insert(format!("{sid}:{}:img:{i}", m.id));
+                        }
+                    }
+                }
+            };
+
+        collect_state(&self.active_state, out);
+        collect_conv(&self.active_session_id, &self.active_conversation, out);
+        for (sid, st) in &self.ui_states {
+            collect_state(st, out);
+            if let Some(conv) = self.conversations.get(sid) {
+                collect_conv(sid, conv, out);
+            }
+        }
+        for (sid, conv) in &self.conversations {
+            if !self.ui_states.contains_key(sid) {
+                collect_conv(sid, conv, out);
+            }
+        }
+    }
+
     pub fn set_retry_payload(
         &mut self,
         prompt: String,
@@ -330,16 +388,61 @@ impl SessionStateManager {
         self.lru.push_back(id.to_string());
     }
 
-    fn evict_oldest(&mut self) {
-        while self.conversations.len() + 1 > self.max_in_memory {
+    fn evict_oldest(&mut self) -> Vec<String> {
+        let mut evicted = Vec::new();
+        let mut attempts = self.lru.len();
+        while (self.conversations.len() + 1 > self.max_in_memory
+            || self.ui_states.len() + 1 > self.max_in_memory)
+            && attempts > 0
+        {
+            attempts -= 1;
             let Some(oldest) = self.lru.pop_front() else {
                 break;
             };
             if oldest == self.active_session_id {
                 self.lru.push_back(oldest);
-                break;
+                continue;
             }
-            self.conversations.remove(&oldest);
+            let removed_conv = self.conversations.remove(&oldest).is_some();
+            let removed_ui = self.ui_states.remove(&oldest).is_some();
+            if removed_conv || removed_ui {
+                evicted.push(oldest);
+            }
         }
+        evicted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evict_oldest_clears_both_conversations_and_ui_states() {
+        let mut mgr = SessionStateManager::new(None, 2);
+        mgr.switch_session("s1".into(), false);
+        mgr.active_mut().last_prompt = "prompt-1".into();
+        mgr.switch_session("s2".into(), false);
+        mgr.active_mut().last_prompt = "prompt-2".into();
+        let evicted = mgr.switch_session("s3".into(), false);
+
+        assert_eq!(evicted, vec!["s1".to_string()]);
+        assert!(mgr.conversations.len() < 2);
+        assert!(mgr.ui_states.len() < 2);
+        assert!(!mgr.conversations.contains_key("s1"));
+        assert!(!mgr.ui_states.contains_key("s1"));
+    }
+
+    #[test]
+    fn evict_oldest_skips_active_session_if_at_front() {
+        let mut mgr = SessionStateManager::new(None, 2);
+        mgr.switch_session("s1".into(), false);
+        mgr.switch_session("s2".into(), false);
+        // Simulate active session accidentally at front of LRU.
+        mgr.lru.push_front("s2".into());
+        let evicted = mgr.switch_session("s3".into(), false);
+        assert!(!evicted.contains(&"s3".to_string()));
+        assert!(mgr.conversations.len() < 2);
+        assert!(mgr.ui_states.len() < 2);
     }
 }

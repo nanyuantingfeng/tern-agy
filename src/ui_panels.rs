@@ -15,12 +15,11 @@ use crate::commands::{
     filter_commands, find_mode_option, find_model_option, find_thinking_option,
 };
 use crate::follow_up::{QuestionAnswerValue, QuestionFieldKind};
-use crate::model::ToolStep;
+use crate::model::{ToolStep, ToolStepCache};
 use crate::prefs::{
     DEFAULT_MODE_ID, DEFAULT_MODEL_ID, DEFAULT_THINKING_ID, DiffMode as DiffModePref, MotionPref,
     ToolDisplay as ToolDisplayPref, TranscriptDensity, UserPrefs,
 };
-use crate::reports::parse_quota_report;
 use crate::state::{InspectTarget, Panel};
 use crate::ui_composer::DOCK_DRAFT_ID;
 use crate::ui_transcript::render_tool_body_nodes;
@@ -1473,7 +1472,7 @@ fn render_usage_panel(ctx: &RenderCtx<'_>) -> Node<Msg> {
         _ => "overview",
     };
 
-    let parsed_rows = parse_quota_report(&state.report_text);
+    let parsed_rows = state.quota_rows();
     let quota_summary = summarize_quota_rows(parsed_rows.as_deref());
     let context_usage = format_context_usage(state.metadata.usage.as_ref());
 
@@ -1705,7 +1704,7 @@ fn format_account_snapshot(ctx: &RenderCtx<'_>) -> Option<String> {
     if let Some(tier) = &ctx.state.metadata.tier {
         parts.push(format!("Tier: {}", tier.name));
     }
-    let rows = parse_quota_report(&ctx.state.report_text);
+    let rows = ctx.state.quota_rows();
     if let Some(summary) = summarize_quota_rows(rows.as_deref()) {
         parts.push(format!(
             "Tightest quota: {} ({})",
@@ -2318,7 +2317,7 @@ fn render_inspect_panel(
                 DiffModePref::Unified => DiffMode::Unified,
                 DiffModePref::Split => DiffMode::Split,
             };
-            scroll = scroll.child(ui::diff().path(path.clone()).mode(mode).hunks(hunks.clone()));
+            scroll = scroll.child(ui::diff().path(path.clone()).mode(mode).hunks((**hunks).clone()));
         }
         InspectTarget::Dir { preview } => {
             let mut list = ui::list::<Msg>().max_lines(20);
@@ -2354,6 +2353,7 @@ fn render_inspect_panel(
                 approved: None,
                 started_at: None,
                 ended_at: None,
+                cache: ToolStepCache::default(),
             };
             for child in render_tool_body_nodes(&step, ctx.cwd, ctx.state.user_prefs.diff_mode) {
                 scroll = scroll.child(child);

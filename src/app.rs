@@ -199,6 +199,7 @@ struct App {
     bg_tx: mpsc::UnboundedSender<BgEvent>,
     bg_rx: mpsc::UnboundedReceiver<BgEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    has_waker: bool,
 
     permissions: Vec<PermissionPromptEvent>,
     active_elicitation_id: Option<String>,
@@ -211,6 +212,7 @@ struct App {
 
     agent_avatar_blob: Option<String>,
     image_blobs: HashMap<String, String>,
+    cached_command_catalog: Vec<Command>,
     osc_5522: Osc5522State,
 
     viewport_cols: u32,
@@ -219,6 +221,9 @@ struct App {
     unseen_completion: Option<UnseenCompletion>,
     last_osc_status: Option<ProgramStatusReport>,
     last_window_title: Option<String>,
+    last_title_session_id: String,
+    last_title_conv_rev: u64,
+    title_meta_dirty: bool,
     last_render_at: Instant,
     dirty: bool,
     force_focus_sync: bool,
@@ -247,6 +252,7 @@ impl App {
         let (acp_tx, acp_rx) = mpsc::unbounded_channel();
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
         let waker = session.waker();
+        let has_waker = waker.is_some();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if let Some(w) = &waker {
                 w.wake();
@@ -289,6 +295,7 @@ impl App {
             bg_tx,
             bg_rx,
             wake,
+            has_waker,
             permissions: Vec::new(),
             active_elicitation_id: None,
             startup_config_queue: VecDeque::new(),
@@ -299,6 +306,7 @@ impl App {
             pending_switch_login: false,
             agent_avatar_blob,
             image_blobs: HashMap::new(),
+            cached_command_catalog: command_catalog(&[]),
             osc_5522: Osc5522State::new(),
             viewport_cols: cols,
             viewport_rows: 36,
@@ -306,6 +314,9 @@ impl App {
             unseen_completion: None,
             last_osc_status: None,
             last_window_title: None,
+            last_title_session_id: String::new(),
+            last_title_conv_rev: u64::MAX,
+            title_meta_dirty: true,
             last_render_at: Instant::now() - Duration::from_secs(1),
             dirty: true,
             force_focus_sync: true,
@@ -345,6 +356,7 @@ impl App {
             Arc::clone(&self.wake),
         );
         self.acp = Some(handle);
+        self.prune_unused_image_blobs();
         self.sync_osc_status();
     }
 
@@ -380,60 +392,52 @@ impl App {
         }
     }
 
-    fn ensure_image_blob(&mut self, key: &str, base64_data: &str, mime_type: &str) {
-        if self.image_blobs.contains_key(key) {
+    fn prune_unused_image_blobs(&mut self) {
+        if self.image_blobs.is_empty() {
             return;
         }
-        if let Ok(bytes) = BASE64.decode(base64_data)
-            && let Ok(blob_id) = self.session.blob(bytes, Some(mime_type))
-        {
-            self.image_blobs.insert(key.to_string(), blob_id);
-        }
+        let mut live = HashSet::new();
+        self.sessions.collect_live_image_blob_keys(&mut live);
+        self.image_blobs.retain(|k, _| live.contains(k));
     }
 
     fn ensure_all_image_blobs(&mut self) {
-        let att: Vec<(String, String, String)> = self
-            .sessions
-            .active()
-            .attached_images
-            .iter()
-            .map(|img| {
-                (
-                    format!("att:{}", img.path),
-                    img.data.clone(),
-                    img.mime_type.clone(),
-                )
-            })
-            .collect();
-        for (k, data, mime) in att {
-            self.ensure_image_blob(&k, &data, &mime);
+        use std::fmt::Write as _;
+
+        let mut key_buf = String::new();
+        let mut missing: Vec<(String, Vec<u8>, String)> = Vec::new();
+
+        for img in &self.sessions.active().attached_images {
+            key_buf.clear();
+            let _ = write!(&mut key_buf, "att:{}", img.path);
+            if !self.image_blobs.contains_key(key_buf.as_str())
+                && let Ok(bytes) = BASE64.decode(&img.data)
+            {
+                missing.push((key_buf.clone(), bytes, img.mime_type.clone()));
+            }
         }
 
-        let msg_imgs: Vec<(String, String, String)> = self
-            .sessions
-            .conversation()
-            .entries
-            .iter()
-            .filter_map(|e| match e {
-                TranscriptEntry::Message(m) if !m.images.is_empty() => Some(
-                    m.images
-                        .iter()
-                        .enumerate()
-                        .map(|(i, img)| {
-                            (
-                                format!("{}:img:{i}", m.id),
-                                img.data.clone(),
-                                img.mime_type.clone(),
-                            )
-                        })
-                        .collect::<Vec<_>>(),
-                ),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        for (k, data, mime) in msg_imgs {
-            self.ensure_image_blob(&k, &data, &mime);
+        let sid = self.sessions.active_session_id();
+        for entry in &self.sessions.conversation().entries {
+            if let TranscriptEntry::Message(m) = entry
+                && !m.images.is_empty()
+            {
+                for (i, img) in m.images.iter().enumerate() {
+                    key_buf.clear();
+                    let _ = write!(&mut key_buf, "{sid}:{}:img:{i}", m.id);
+                    if !self.image_blobs.contains_key(key_buf.as_str())
+                        && let Ok(bytes) = BASE64.decode(&img.data)
+                    {
+                        missing.push((key_buf.clone(), bytes, img.mime_type.clone()));
+                    }
+                }
+            }
+        }
+
+        for (key, bytes, mime) in missing {
+            if let Ok(blob_id) = self.session.blob(bytes, Some(&mime)) {
+                self.image_blobs.insert(key, blob_id);
+            }
         }
     }
 
@@ -456,6 +460,8 @@ impl App {
                 }
             } else if self.state.busy || self.state.agent_connecting {
                 Duration::from_millis(120)
+            } else if self.has_waker {
+                Duration::from_secs(2)
             } else {
                 Duration::from_millis(250)
             };
@@ -546,6 +552,18 @@ impl App {
 
     fn sync_window_title(&mut self) {
         let sid = self.sessions.active_session_id();
+        let conv_rev = self.sessions.conversation().revision();
+        if !self.title_meta_dirty
+            && self.last_title_conv_rev == conv_rev
+            && self.last_title_session_id == sid
+        {
+            return;
+        }
+        self.last_title_session_id.clear();
+        self.last_title_session_id.push_str(sid);
+        self.last_title_conv_rev = conv_rev;
+        self.title_meta_dirty = false;
+
         let workspace_name = self
             .cwd
             .file_name()
@@ -602,8 +620,7 @@ impl App {
         }
         let draft = &self.sessions.active().draft;
         if let Some(query) = command_query(&draft.text) {
-            let catalog = command_catalog(&self.state.metadata.available_commands);
-            let matches = filter_commands(&catalog, query);
+            let matches = filter_commands(&self.cached_command_catalog, query);
             return (matches, Vec::new());
         }
         if let Some(mention) = at_mention_query(&draft.text, draft.cursor) {
@@ -779,7 +796,7 @@ impl App {
                     self.state.report_loading = false;
                     match res {
                         Ok(text) => {
-                            self.state.report_text = text;
+                            self.state.set_report_text(text);
                             self.state.panel_error.clear();
                         }
                         Err(err) => {
@@ -902,20 +919,30 @@ impl App {
                 self.state.authentication = authentication;
                 self.state.authentication_known = true;
                 self.state.metadata = metadata;
+                self.cached_command_catalog =
+                    command_catalog(&self.state.metadata.available_commands);
                 self.state.phase = "Ready".to_string();
-                self.sessions.switch_session(session_id.clone(), false);
+                let evicted = self.sessions.switch_session(session_id.clone(), false);
+                if !evicted.is_empty() {
+                    self.prune_unused_image_blobs();
+                }
                 if let Ok(Some(name)) = self.session_names_store.get(&session_id) {
                     self.session_names.insert(session_id, name);
                 }
+                self.title_meta_dirty = true;
                 self.queue_startup_config();
                 self.sync_osc_status();
                 self.continue_startup_sequence();
             }
             AcpEvent::SessionChanged(session_id) => {
-                self.sessions.switch_session(session_id.clone(), false);
+                let evicted = self.sessions.switch_session(session_id.clone(), false);
+                if !evicted.is_empty() {
+                    self.prune_unused_image_blobs();
+                }
                 if let Ok(Some(name)) = self.session_names_store.get(&session_id) {
                     self.session_names.insert(session_id, name);
                 }
+                self.title_meta_dirty = true;
                 self.state.phase = "Ready".to_string();
             }
             AcpEvent::Update(notification) => {
@@ -929,6 +956,7 @@ impl App {
                             } else {
                                 self.session_titles.insert(sid.clone(), trimmed.to_string());
                             }
+                            self.title_meta_dirty = true;
                             if let Some(listed) = self
                                 .state
                                 .listed_sessions
@@ -940,6 +968,7 @@ impl App {
                         }
                         MaybeUndefined::Null => {
                             self.session_titles.remove(&sid);
+                            self.title_meta_dirty = true;
                             if let Some(listed) = self
                                 .state
                                 .listed_sessions
@@ -953,29 +982,23 @@ impl App {
                     }
                 }
                 let now = now_ms();
-                let chars = match &notification.update {
-                    SessionUpdate::AgentMessageChunk(c) | SessionUpdate::AgentThoughtChunk(c) => {
-                        crate::model::content_text(&c.content).chars().count() as u64
-                    }
-                    _ => 0,
-                };
+                let show_timestamps = self.state.user_prefs.show_timestamps;
+                let chars = self.sessions.conversation_mut().update_with_lazy_time(
+                    &notification.update,
+                    now,
+                    || show_timestamps.then(clock_time),
+                );
                 if chars > 0 && self.state.busy {
                     self.state.turn_stream_chars += chars;
                     if self.state.turn_first_chunk_at.is_none() {
                         self.state.turn_first_chunk_at = Some(now);
                     }
                 }
-                let t = self
-                    .state
-                    .user_prefs
-                    .show_timestamps
-                    .then(clock_time);
-                self.sessions
-                    .conversation_mut()
-                    .update(&notification.update, now, t);
             }
             AcpEvent::Metadata(metadata) => {
                 self.state.metadata = metadata;
+                self.cached_command_catalog =
+                    command_catalog(&self.state.metadata.available_commands);
             }
             AcpEvent::Permission(perm) => {
                 if self
@@ -1186,6 +1209,7 @@ impl App {
                                 self.session_titles.insert(sid, title.to_string());
                             }
                         }
+                        self.title_meta_dirty = true;
                         if cursor.is_some() {
                             self.state.listed_sessions.extend(resp.sessions);
                         } else {
@@ -1897,8 +1921,8 @@ impl App {
                 }
             }
             Panel::Help => {
-                let catalog = command_catalog(&self.state.metadata.available_commands);
-                let filtered = filter_commands(&catalog, &self.state.panel_draft.text);
+                let filtered =
+                    filter_commands(&self.cached_command_catalog, &self.state.panel_draft.text);
                 if key.is("up") && !filtered.is_empty() {
                     let len = filtered.len();
                     self.state.panel_selection = (self.state.panel_selection + len - 1) % len;
@@ -2330,16 +2354,29 @@ impl App {
                 self.connect_agent();
             }
             Msg::RetryLastPrompt => {
-                let st = self.sessions.active().clone();
-                if !st.last_prompt.is_empty() {
-                    self.sessions.active_mut().draft = Draft {
-                        cursor: utf16_len(&st.last_prompt),
-                        text: st.last_prompt,
+                let retry_payload = {
+                    let st = self.sessions.active();
+                    if st.last_prompt.is_empty() {
+                        None
+                    } else {
+                        Some((
+                            st.last_prompt.clone(),
+                            st.last_files.clone(),
+                            st.last_dirs.clone(),
+                            st.last_images.clone(),
+                        ))
+                    }
+                };
+                if let Some((last_prompt, last_files, last_dirs, last_images)) = retry_payload {
+                    let active = self.sessions.active_mut();
+                    active.draft = Draft {
+                        cursor: utf16_len(&last_prompt),
+                        text: last_prompt,
                         anchor: None,
                     };
-                    self.sessions.active_mut().attached_files = st.last_files;
-                    self.sessions.active_mut().attached_dirs = st.last_dirs;
-                    self.sessions.active_mut().attached_images = st.last_images;
+                    active.attached_files = last_files;
+                    active.attached_dirs = last_dirs;
+                    active.attached_images = last_images;
                     self.submit_current_draft();
                 }
             }
@@ -2586,6 +2623,9 @@ impl App {
                     acp.close_session(sid.clone());
                     self.sessions.delete_session(&sid);
                     self.session_titles.remove(&sid);
+                    self.session_names.remove(&sid);
+                    self.title_meta_dirty = true;
+                    self.prune_unused_image_blobs();
                     self.state
                         .listed_sessions
                         .retain(|s| s.session_id.0.as_ref() != sid);
@@ -2648,6 +2688,7 @@ impl App {
                             self.session_names.remove(&sid);
                             self.set_toast("Local name cleared", None);
                         }
+                        self.title_meta_dirty = true;
                         self.close_panel();
                     }
                     Err(err) => {
@@ -3644,27 +3685,32 @@ impl App {
     }
 
     fn submit_current_draft(&mut self) {
-        let st = self.sessions.active().clone();
-        let text = st.draft.text.clone();
-        let trimmed = text.trim();
-
-        let has_attachments = !st.attached_files.is_empty()
-            || !st.attached_dirs.is_empty()
-            || !st.attached_images.is_empty();
-        if trimmed.is_empty() && !has_attachments {
+        let (is_empty, local_cmd) = {
+            let st = self.sessions.active();
+            let trimmed = st.draft.text.trim();
+            let has_attachments = !st.attached_files.is_empty()
+                || !st.attached_dirs.is_empty()
+                || !st.attached_images.is_empty();
+            if trimmed.is_empty() && !has_attachments {
+                (true, None)
+            } else if trimmed.starts_with('/') && !has_attachments {
+                let matched = resolve_command(trimmed, &self.cached_command_catalog)
+                    .and_then(|(cmd, args)| cmd.local.map(|local| (local, args)));
+                (false, matched)
+            } else {
+                (false, None)
+            }
+        };
+        if is_empty {
             return;
         }
 
         // Check local slash commands first.
-        if trimmed.starts_with('/') && !has_attachments {
-            let catalog = command_catalog(&self.state.metadata.available_commands);
-            if let Some((cmd, args)) = resolve_command(trimmed, &catalog)
-                && let Some(local) = cmd.local
-            {
-                self.sessions.clear_pending_draft_inputs();
-                self.execute_local_command(local, &args);
-                return;
-            }
+        if let Some((local, args)) = local_cmd {
+            self.sessions.clear_pending_draft_inputs();
+            self.prune_unused_image_blobs();
+            self.execute_local_command(local, &args);
+            return;
         }
 
         if !self.has_agent || self.state.disconnected {
@@ -3672,21 +3718,19 @@ impl App {
             return;
         }
 
+        let (text, attached_files, attached_dirs, attached_images) =
+            self.sessions.take_pending_draft_inputs();
+
         // Queue while busy.
         if self.state.busy {
-            self.sessions.enqueue_prompt(
-                text,
-                st.attached_files,
-                st.attached_dirs,
-                st.attached_images,
-            );
-            self.sessions.clear_pending_draft_inputs();
+            self.sessions
+                .enqueue_prompt(text, attached_files, attached_dirs, attached_images);
             self.set_toast("Queued follow-up prompt", None);
             return;
         }
 
-        self.sessions.clear_pending_draft_inputs();
-        self.prepare_and_send_prompt(text, st.attached_files, st.attached_dirs, st.attached_images);
+        self.prepare_and_send_prompt(text, attached_files, attached_dirs, attached_images);
+        self.prune_unused_image_blobs();
     }
 
     fn send_queued_head(&mut self) {
@@ -3801,13 +3845,13 @@ impl App {
     }
 
     fn export_transcript(&mut self, requested_name: Option<&str>) {
-        let sid = self.sessions.active_session_id().to_string();
-        let entries = self.sessions.conversation().entries.clone();
+        let sid = self.sessions.active_session_id();
+        let entries = &self.sessions.conversation().entries;
         let is_json = requested_name.is_some_and(|n| n.ends_with(".json"));
         let contents = if is_json {
-            export_transcript_json(&entries, &sid)
+            export_transcript_json(entries, sid)
         } else {
-            export_transcript_markdown(&entries, &sid)
+            export_transcript_markdown(entries, sid)
         };
         let cwd = self.cwd.clone();
         let req = requested_name.map(ToOwned::to_owned);

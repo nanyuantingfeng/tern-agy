@@ -189,7 +189,7 @@ impl Osc5522State {
                 {
                     if entry.bytes.len().saturating_add(chunk.len()) > MAX_PASTE_BYTES {
                         entry.oversized = true;
-                        entry.bytes.clear();
+                        entry.bytes = Vec::new();
                     } else {
                         entry.bytes.extend_from_slice(&chunk);
                     }
@@ -220,11 +220,10 @@ impl Osc5522State {
                 let text = String::from_utf8_lossy(&entry.bytes).into_owned();
                 Some(Osc5522Action::PasteText(text))
             }
-            "EPERM" | "EINVAL" | "ENOENT" | "ENOSYS" => {
+            _ => {
                 self.reads.remove(req_id);
                 None
             }
-            _ => None,
         }
     }
 }
@@ -342,5 +341,33 @@ mod tests {
                 bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
             })
         );
+    }
+
+    #[test]
+    fn releases_buffer_on_oversized_paste_and_cleans_up_unknown_error_status() {
+        let mut st = Osc5522State::new();
+        st.reads.insert(
+            "p-big".to_string(),
+            PendingRead {
+                mime: "text/plain".to_string(),
+                bytes: vec![b'x'; MAX_PASTE_BYTES - 1],
+                oversized: false,
+            },
+        );
+        let extra = BASE64.encode(b"overflow");
+        assert_eq!(
+            st.handle_packet(format!("type=read:status=DATA:id=p-big;{extra}").as_bytes(), true),
+            None
+        );
+        let entry = st.reads.get("p-big").expect("entry retained until DONE");
+        assert!(entry.oversized);
+        assert_eq!(entry.bytes.capacity(), 0);
+
+        // Any unexpected error status cleans up the pending read instead of leaking it.
+        assert_eq!(
+            st.handle_packet(b"type=read:status=EBUSY:id=p-big", true),
+            None
+        );
+        assert!(!st.reads.contains_key("p-big"));
     }
 }

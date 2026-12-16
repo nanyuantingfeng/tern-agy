@@ -202,7 +202,8 @@ async fn run_tern_subcommand(
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     let Ok(child) = cmd.spawn() else {
         return TernOpenResult {
             ok: false,
@@ -373,7 +374,8 @@ end run"#,
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
             let _ = tokio::time::timeout(Duration::from_secs(2), cmd.status()).await;
         }
     }
@@ -384,7 +386,8 @@ end run"#,
             cmd.args(["-a", "agyx", title, body])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null());
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
             let _ = tokio::time::timeout(Duration::from_secs(2), cmd.status()).await;
         }
     }

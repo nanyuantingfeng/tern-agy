@@ -8,7 +8,8 @@ Usage: agyx [--cwd DIRECTORY] [--add-dir DIRECTORY]... [--agy EXECUTABLE]
                 [--agent NAME] [--model MODEL] [--mode MODE] [--thinking LEVEL]
                 [--append-system-prompt TEXT] [--sandbox | --no-sandbox]
                 [--max-fps N] [--motion MODE]
-                [-c | --continue | --conversation SESSION_ID] [-i PROMPT | PROMPT]
+                [-c | --continue | -r ID | --resume ID | --conversation ID | --restore [ID] | --new]
+                [-i PROMPT | PROMPT]
        agyx --doctor [--json]
        agyx --version
 
@@ -25,7 +26,10 @@ Usage: agyx [--cwd DIRECTORY] [--add-dir DIRECTORY]... [--agy EXECUTABLE]
   --max-fps N              Cap native streaming render rate (5-60, default 25)
   --motion MODE            Motion preference: auto, full, or reduced (alias: reduce)
   -c, --continue           Resume/load the most recent conversation in this workspace
+  -r, --resume ID          Resume/load a specific conversation ID on startup (alias: --conversation)
   --conversation ID        Resume/load a specific conversation ID on startup
+  --restore [ID]           Restore a specific conversation ID or this Tern pane's last session
+  --new                    Always start a fresh conversation (skip Tern pane auto-restore)
   -i, --prompt-interactive Submit an initial prompt automatically once ready (or pass [PROMPT])
   --doctor                 Check local prerequisites without login or model requests
   --json                   Output --doctor diagnostics as JSON
@@ -56,6 +60,9 @@ pub struct ParsedCliArgs {
     pub motion: Option<MotionPref>,
     pub continue_last: bool,
     pub conversation_id: Option<String>,
+    pub restore_pane: bool,
+    pub force_new: bool,
+    pub restore_args: Vec<String>,
     pub initial_prompt: Option<String>,
 }
 
@@ -136,6 +143,8 @@ pub fn parse_cli_args(argv: &[String], base_cwd: &Path) -> Result<ParsedCliArgs,
     let mut motion_raw: Option<String> = None;
     let mut continue_last = false;
     let mut conversation_id: Option<String> = None;
+    let mut restore_pane = false;
+    let mut force_new = false;
     let mut prompt_interactive: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
 
@@ -168,6 +177,7 @@ pub fn parse_cli_args(argv: &[String], base_cwd: &Path) -> Result<ParsedCliArgs,
                 "--doctor" => doctor = true,
                 "--json" => doctor_json = true,
                 "-c" | "--continue" => continue_last = true,
+                "--new" => force_new = true,
                 "--cwd" => cwd_opt = Some(take_val(flag, inline_val, &mut i)?),
                 "--add-dir" => add_dirs.push(take_val(flag, inline_val, &mut i)?),
                 "--agy" => agy = Some(take_val(flag, inline_val, &mut i)?),
@@ -183,7 +193,31 @@ pub fn parse_cli_args(argv: &[String], base_cwd: &Path) -> Result<ParsedCliArgs,
                 "--no-sandbox" => sandbox_off = true,
                 "--max-fps" => max_fps_raw = Some(take_val(flag, inline_val, &mut i)?),
                 "--motion" => motion_raw = Some(take_val(flag, inline_val, &mut i)?),
-                "--conversation" => conversation_id = Some(take_val(flag, inline_val, &mut i)?),
+                "-r" | "--resume" | "--conversation" => {
+                    let val = take_val(flag, inline_val, &mut i)?;
+                    if val.trim().is_empty() {
+                        return Err(format!("Option {flag} requires a non-empty session ID."));
+                    }
+                    conversation_id = Some(val.trim().to_string());
+                }
+                "--restore" => {
+                    if let Some(v) = inline_val {
+                        let trimmed = v.trim();
+                        if trimmed.is_empty() {
+                            restore_pane = true;
+                        } else {
+                            conversation_id = Some(trimmed.to_string());
+                        }
+                    } else if let Some(next) = argv.get(i + 1)
+                        && !next.starts_with('-')
+                        && !next.chars().any(char::is_whitespace)
+                    {
+                        i += 1;
+                        conversation_id = Some(next.clone());
+                    } else {
+                        restore_pane = true;
+                    }
+                }
                 "-i" | "--prompt-interactive" => {
                     prompt_interactive = Some(take_val(flag, inline_val, &mut i)?)
                 }
@@ -214,6 +248,9 @@ pub fn parse_cli_args(argv: &[String], base_cwd: &Path) -> Result<ParsedCliArgs,
             motion: None,
             continue_last: false,
             conversation_id: None,
+            restore_pane: false,
+            force_new: false,
+            restore_args: Vec::new(),
             initial_prompt: None,
         });
     }
@@ -236,6 +273,9 @@ pub fn parse_cli_args(argv: &[String], base_cwd: &Path) -> Result<ParsedCliArgs,
             motion: None,
             continue_last: false,
             conversation_id: None,
+            restore_pane: false,
+            force_new: false,
+            restore_args: Vec::new(),
             initial_prompt: None,
         });
     }
@@ -243,8 +283,14 @@ pub fn parse_cli_args(argv: &[String], base_cwd: &Path) -> Result<ParsedCliArgs,
     if doctor_json && !doctor {
         return Err("--json is supported only with --doctor.".into());
     }
-    if continue_last && conversation_id.is_some() {
-        return Err("Choose either --continue or --conversation, not both.".into());
+    let session_modes = usize::from(continue_last)
+        + usize::from(conversation_id.is_some())
+        + usize::from(restore_pane)
+        + usize::from(force_new);
+    if session_modes > 1 {
+        return Err(
+            "Choose only one of --continue, --resume/--conversation, --restore, or --new.".into(),
+        );
     }
     if sandbox_on && sandbox_off {
         return Err("Choose either --sandbox or --no-sandbox, not both.".into());
@@ -286,6 +332,28 @@ pub fn parse_cli_args(argv: &[String], base_cwd: &Path) -> Result<ParsedCliArgs,
         additional_directories.push(resolved);
     }
 
+    let resolved_thinking = thinking.or(effort);
+    let resolved_sandbox = if sandbox_on {
+        Some(true)
+    } else if sandbox_off {
+        Some(false)
+    } else {
+        None
+    };
+    let restore_args = build_restore_args(
+        cwd_opt.is_some().then_some(&cwd),
+        &additional_directories,
+        agy.as_deref(),
+        agent_name.as_deref(),
+        model.as_deref(),
+        mode.as_deref(),
+        resolved_thinking.as_deref(),
+        append_system_prompt.as_deref(),
+        resolved_sandbox,
+        max_fps,
+        motion,
+    );
+
     Ok(ParsedCliArgs {
         help: false,
         version: false,
@@ -297,21 +365,86 @@ pub fn parse_cli_args(argv: &[String], base_cwd: &Path) -> Result<ParsedCliArgs,
         agent_name,
         model,
         mode,
-        thinking: thinking.or(effort),
+        thinking: resolved_thinking,
         append_system_prompt,
-        sandbox: if sandbox_on {
-            Some(true)
-        } else if sandbox_off {
-            Some(false)
-        } else {
-            None
-        },
+        sandbox: resolved_sandbox,
         max_fps,
         motion,
         continue_last,
         conversation_id,
+        restore_pane,
+        force_new,
+        restore_args,
         initial_prompt: prompt_interactive.or_else(|| positionals.into_iter().next()),
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_restore_args(
+    explicit_cwd: Option<&Path>,
+    additional_directories: &[PathBuf],
+    agy: Option<&str>,
+    agent_name: Option<&str>,
+    model: Option<&str>,
+    mode: Option<&str>,
+    thinking: Option<&str>,
+    append_system_prompt: Option<&str>,
+    sandbox: Option<bool>,
+    max_fps: Option<u32>,
+    motion: Option<MotionPref>,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(dir) = explicit_cwd {
+        args.push("--cwd".to_string());
+        args.push(dir.display().to_string());
+    }
+    for dir in additional_directories {
+        args.push("--add-dir".to_string());
+        args.push(dir.display().to_string());
+    }
+    if let Some(v) = agy {
+        args.push("--agy".to_string());
+        args.push(v.to_string());
+    }
+    if let Some(v) = agent_name {
+        args.push("--agent".to_string());
+        args.push(v.to_string());
+    }
+    if let Some(v) = model {
+        args.push("--model".to_string());
+        args.push(v.to_string());
+    }
+    if let Some(v) = mode {
+        args.push("--mode".to_string());
+        args.push(v.to_string());
+    }
+    if let Some(v) = thinking {
+        args.push("--thinking".to_string());
+        args.push(v.to_string());
+    }
+    if let Some(v) = append_system_prompt {
+        args.push("--append-system-prompt".to_string());
+        args.push(v.to_string());
+    }
+    match sandbox {
+        Some(true) => args.push("--sandbox".to_string()),
+        Some(false) => args.push("--no-sandbox".to_string()),
+        None => {}
+    }
+    if let Some(fps) = max_fps {
+        args.push("--max-fps".to_string());
+        args.push(fps.to_string());
+    }
+    if let Some(m) = motion {
+        let label = match m {
+            MotionPref::Auto => "auto",
+            MotionPref::Full => "full",
+            MotionPref::Reduced => "reduced",
+        };
+        args.push("--motion".to_string());
+        args.push(label.to_string());
+    }
+    args
 }
 
 pub fn build_fallback_agy_args(parsed: &ParsedCliArgs, sandbox_enabled: bool) -> Vec<String> {
@@ -414,5 +547,38 @@ mod tests {
             .map(String::from)
             .collect();
         assert!(parse_cli_args(&sandbox_conflict, dir.path()).is_err());
+
+        // --resume / -r / --restore / --new
+        let resume_args: Vec<String> = ["-r", "sess-123", "--no-sandbox"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let parsed_resume = parse_cli_args(&resume_args, dir.path()).unwrap();
+        assert_eq!(parsed_resume.conversation_id.as_deref(), Some("sess-123"));
+        assert!(!parsed_resume.restore_pane);
+        assert_eq!(parsed_resume.restore_args, vec!["--no-sandbox"]);
+
+        let bare_restore: Vec<String> = ["--restore", "--model", "gemini"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let parsed_bare = parse_cli_args(&bare_restore, dir.path()).unwrap();
+        assert!(parsed_bare.restore_pane);
+        assert_eq!(parsed_bare.conversation_id, None);
+        assert_eq!(parsed_bare.restore_args, vec!["--model", "gemini"]);
+
+        let id_restore: Vec<String> = ["--restore", "sess-456"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let parsed_id_restore = parse_cli_args(&id_restore, dir.path()).unwrap();
+        assert!(!parsed_id_restore.restore_pane);
+        assert_eq!(parsed_id_restore.conversation_id.as_deref(), Some("sess-456"));
+
+        let new_conflict: Vec<String> = ["--new", "--restore"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(parse_cli_args(&new_conflict, dir.path()).is_err());
     }
 }

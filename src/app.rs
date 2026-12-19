@@ -51,6 +51,7 @@ use crate::follow_up::{
     parse_elicitation_request,
 };
 use crate::model::{MessageRole, ToolApproval, TranscriptEntry};
+use crate::pane_sessions::{PaneSessionStore, current_tern_pane_id, paths_match};
 use crate::permissions::{
     ApprovalAction, SessionAllowRule, build_approval_choices, default_approval_choice_index,
     find_server_allow_option_id, find_server_reject_option_id,
@@ -180,6 +181,8 @@ struct App {
     rt: tokio::runtime::Runtime,
     cli: ParsedCliArgs,
     cwd: PathBuf,
+    pane_id: Option<String>,
+    pane_sessions: PaneSessionStore,
     prefs_store: PrefsStore,
     session_names_store: SessionNames,
     session_names: HashMap<String, String>,
@@ -205,10 +208,12 @@ struct App {
     active_elicitation_id: Option<String>,
     startup_config_queue: VecDeque<(String, SessionConfigOptionValue)>,
     pending_initial_prompt: Option<String>,
-    pending_startup_resume: Option<StartupResume>,
+    pending_continue_latest: bool,
+    startup_initial_session_id: Option<String>,
     preferred_mode: Option<String>,
     reapply_mode_after_resume: bool,
     pending_switch_login: bool,
+    user_requested_quit: bool,
 
     agent_avatar_blob: Option<String>,
     image_blobs: HashMap<String, String>,
@@ -228,11 +233,6 @@ struct App {
     dirty: bool,
     force_focus_sync: bool,
     min_frame_interval: Duration,
-}
-
-enum StartupResume {
-    ContinueLatest,
-    Specific(String),
 }
 
 impl App {
@@ -262,14 +262,35 @@ impl App {
         let max_fps = cli.max_fps.unwrap_or(20).clamp(1, 60);
         let min_frame_interval = Duration::from_millis(1000 / max_fps as u64);
 
+        let pane_id = current_tern_pane_id();
+        let pane_sessions = PaneSessionStore::new(None);
         let pending_initial_prompt = cli.initial_prompt.clone();
         let preferred_mode = cli.mode.clone();
-        let pending_startup_resume = if let Some(cid) = &cli.conversation_id {
-            Some(StartupResume::Specific(cid.clone()))
+
+        let (startup_initial_session_id, pending_continue_latest) = if cli.force_new {
+            (None, false)
+        } else if let Some(cid) = &cli.conversation_id {
+            (Some(cid.clone()), false)
+        } else if cli.restore_pane {
+            let saved = pane_id
+                .as_deref()
+                .and_then(|pid| pane_sessions.get(pid))
+                .or_else(|| pane_sessions.find_latest_unclean_for_cwd(&cwd));
+            match saved {
+                Some(rec) => (Some(rec.session_id), false),
+                None => (None, true),
+            }
         } else if cli.continue_last {
-            Some(StartupResume::ContinueLatest)
+            (None, true)
+        } else if cli.initial_prompt.is_none()
+            && let Some(pid) = pane_id.as_deref()
+            && let Some(rec) = pane_sessions.get(pid)
+            && !rec.clean_exit
+            && paths_match(std::path::Path::new(&rec.cwd), &cwd)
+        {
+            (Some(rec.session_id), false)
         } else {
-            None
+            (None, false)
         };
 
         Self {
@@ -278,6 +299,8 @@ impl App {
             rt,
             cli,
             cwd,
+            pane_id,
+            pane_sessions,
             prefs_store,
             session_names_store,
             session_names: HashMap::new(),
@@ -300,10 +323,12 @@ impl App {
             active_elicitation_id: None,
             startup_config_queue: VecDeque::new(),
             pending_initial_prompt,
-            pending_startup_resume,
+            pending_continue_latest,
+            startup_initial_session_id,
             preferred_mode,
             reapply_mode_after_resume: false,
             pending_switch_login: false,
+            user_requested_quit: false,
             agent_avatar_blob,
             image_blobs: HashMap::new(),
             cached_command_catalog: command_catalog(&[]),
@@ -328,6 +353,18 @@ impl App {
         self.cli.sandbox.unwrap_or(self.state.user_prefs.sandbox)
     }
 
+    fn persist_active_pane_session(&self, session_id: &str) {
+        if let Some(pane_id) = self.pane_id.as_deref() {
+            let _ = self.pane_sessions.record_active(
+                pane_id,
+                session_id,
+                &self.cwd,
+                &self.cli.restore_args,
+                now_ms(),
+            );
+        }
+    }
+
     fn connect_agent(&mut self) {
         if let Some(old) = self.acp.take() {
             old.shutdown_async();
@@ -341,6 +378,11 @@ impl App {
         self.state.connection_stage = Some(crate::acp::ConnectionStage::Spawning);
         self.state.phase = "Connecting to Antigravity".to_string();
 
+        let initial_session_id = self.startup_initial_session_id.take().or_else(|| {
+            let active = self.sessions.active_session_id();
+            (!active.is_empty() && active != "local").then(|| active.to_string())
+        });
+
         let opts = AgentConnectOptions {
             cwd: self.cwd.clone(),
             executable: self.cli.agy.clone().unwrap_or_else(|| "agy".to_string()),
@@ -348,6 +390,7 @@ impl App {
             agent_name: self.cli.agent_name.clone(),
             append_system_prompt: self.cli.append_system_prompt.clone(),
             sandbox: self.effective_sandbox(),
+            initial_session_id,
         };
         let handle = spawn_acp_connection(
             self.rt.handle(),
@@ -499,6 +542,11 @@ impl App {
     }
 
     fn shutdown(&mut self) {
+        if self.user_requested_quit
+            && let Some(pane_id) = self.pane_id.as_deref()
+        {
+            let _ = self.pane_sessions.mark_clean_exit(pane_id, now_ms());
+        }
         let _ = self.session.write_raw(DISABLE_PASTE_EVENTS);
         let idle_seq = build_program_status_sequence(&ProgramStatusReport {
             state: ProgramStatusState::Idle,
@@ -906,6 +954,9 @@ impl App {
             }
             AcpEvent::Connected {
                 session_id,
+                restored,
+                replayed,
+                restore_fallback,
                 capabilities,
                 prompt_capabilities,
                 authentication,
@@ -922,15 +973,23 @@ impl App {
                 self.cached_command_catalog =
                     command_catalog(&self.state.metadata.available_commands);
                 self.state.phase = "Ready".to_string();
-                let evicted = self.sessions.switch_session(session_id.clone(), false);
+                let evicted = self
+                    .sessions
+                    .switch_session(session_id.clone(), restored && replayed);
                 if !evicted.is_empty() {
                     self.prune_unused_image_blobs();
                 }
+                self.persist_active_pane_session(&session_id);
                 if let Ok(Some(name)) = self.session_names_store.get(&session_id) {
                     self.session_names.insert(session_id, name);
                 }
+                if restored {
+                    self.set_toast("Restored previous session", None);
+                } else if let Some(reason) = restore_fallback {
+                    self.set_toast("Previous session unavailable; started new session", Some(reason));
+                }
                 self.title_meta_dirty = true;
-                self.queue_startup_config();
+                self.queue_startup_config(restored);
                 self.sync_osc_status();
                 self.continue_startup_sequence();
             }
@@ -939,6 +998,7 @@ impl App {
                 if !evicted.is_empty() {
                     self.prune_unused_image_blobs();
                 }
+                self.persist_active_pane_session(&session_id);
                 if let Ok(Some(name)) = self.session_names_store.get(&session_id) {
                     self.session_names.insert(session_id, name);
                 }
@@ -1220,9 +1280,8 @@ impl App {
                         self.state.sessions_loaded_at = now_ms();
                         self.state.panel_error.clear();
 
-                        if let Some(StartupResume::ContinueLatest) =
-                            self.pending_startup_resume.take()
-                        {
+                        if self.pending_continue_latest {
+                            self.pending_continue_latest = false;
                             if let Some(latest) = self.state.listed_sessions.first() {
                                 let target = latest.session_id.0.to_string();
                                 self.request_resume_or_load(target);
@@ -1233,7 +1292,8 @@ impl App {
                     }
                     Err(err) => {
                         self.state.panel_error = err;
-                        if self.pending_startup_resume.take().is_some() {
+                        if self.pending_continue_latest {
+                            self.pending_continue_latest = false;
                             self.run_pending_initial_prompt();
                         }
                     }
@@ -1315,7 +1375,7 @@ impl App {
         }
     }
 
-    fn queue_startup_config(&mut self) {
+    fn queue_startup_config(&mut self, restored_session: bool) {
         self.startup_config_queue.clear();
         let options = &self.state.metadata.config_options;
 
@@ -1351,10 +1411,15 @@ impl App {
             }
         }
 
-        // Apply --mode / preferred mode if explicitly requested, OR default to `auto` when advertised.
-        let desired_mode = self.desired_mode().to_string();
-        if let Some(opt) = find_mode_option(options)
-            && let Some(val) = resolve_config_choice(opt, &desired_mode)
+        // Apply --mode / preferred mode if explicitly requested, OR default to `auto` on fresh sessions.
+        let desired_mode = if restored_session {
+            self.cli.mode.as_deref()
+        } else {
+            Some(self.desired_mode())
+        };
+        if let Some(desired_mode) = desired_mode
+            && let Some(opt) = find_mode_option(options)
+            && let Some(val) = resolve_config_choice(opt, desired_mode)
         {
             let cur = match &opt.kind {
                 SessionConfigKind::Select(s) => s.current_value.0.as_ref(),
@@ -1423,24 +1488,15 @@ impl App {
     }
 
     fn finish_startup_sequence(&mut self) {
-        if let Some(resume) = self.pending_startup_resume.take() {
-            match resume {
-                StartupResume::Specific(sid) => {
-                    self.request_resume_or_load(sid);
-                    return;
-                }
-                StartupResume::ContinueLatest => {
-                    if self.capabilities.list_sessions
-                        && let Some(acp) = &self.acp
-                    {
-                        self.pending_startup_resume = Some(StartupResume::ContinueLatest);
-                        self.state.sessions_loading = true;
-                        acp.list_sessions(None, false);
-                        return;
-                    }
-                }
-            }
+        if self.pending_continue_latest
+            && self.capabilities.list_sessions
+            && let Some(acp) = &self.acp
+        {
+            self.state.sessions_loading = true;
+            acp.list_sessions(None, false);
+            return;
         }
+        self.pending_continue_latest = false;
         self.run_pending_initial_prompt();
     }
 
@@ -1563,6 +1619,7 @@ impl App {
 
         // Global Ctrl+Q / Cmd+Q quits cleanly; Ctrl+C cancels active turn or exits.
         if key.is("ctrl+q") || key.is("meta+q") {
+            self.user_requested_quit = true;
             self.state.quitting = true;
             self.dirty = true;
             return;
@@ -1571,6 +1628,7 @@ impl App {
             if self.state.busy {
                 self.cancel_active_turn();
             } else {
+                self.user_requested_quit = true;
                 self.state.quitting = true;
             }
             self.dirty = true;
@@ -2622,6 +2680,7 @@ impl App {
                 if let Some(acp) = &self.acp {
                     acp.close_session(sid.clone());
                     self.sessions.delete_session(&sid);
+                    self.pane_sessions.remove_session(&sid);
                     self.session_titles.remove(&sid);
                     self.session_names.remove(&sid);
                     self.title_meta_dirty = true;
@@ -2907,7 +2966,7 @@ impl App {
                     if !sid.is_empty()
                         && (self.capabilities.resume_session || self.capabilities.load_session)
                     {
-                        self.pending_startup_resume = Some(StartupResume::Specific(sid));
+                        self.startup_initial_session_id = Some(sid);
                         self.reapply_mode_after_resume = true;
                     }
                     self.set_toast(
@@ -3179,7 +3238,7 @@ impl App {
                         if !sid.is_empty()
                             && (self.capabilities.resume_session || self.capabilities.load_session)
                         {
-                            self.pending_startup_resume = Some(StartupResume::Specific(sid));
+                            self.startup_initial_session_id = Some(sid);
                             self.reapply_mode_after_resume = true;
                         }
                         self.set_toast(
@@ -3469,6 +3528,7 @@ impl App {
             LocalCommand::Help => self.open_panel(Panel::Help),
             LocalCommand::Keys => self.open_panel(Panel::Keys),
             LocalCommand::Exit => {
+                self.user_requested_quit = true;
                 self.state.quitting = true;
             }
         }

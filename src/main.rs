@@ -10,6 +10,7 @@ mod draft;
 mod files;
 mod follow_up;
 mod model;
+mod pane_sessions;
 mod permissions;
 mod prefs;
 mod reports;

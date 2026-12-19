@@ -35,6 +35,7 @@ agy acp --sandbox (official Antigravity CLI subprocess)
 - **Rich Clipboard Paste (`OSC 5522`)**: Enables unsolicited paste events so `Cmd+V` / `Ctrl+Shift+V` delivers screenshots, images (up to 10 MiB), file URI lists, and text directly through Tern, with local clipboard fallback (`arboard` / `wl-clipboard` / `xclip`).
 - **Attention Notifications (`OSC 9` + Desktop)**: Sends terminal attention alerts and desktop notifications (`osascript` on macOS, `notify-send` on Linux) when long turns (`>= 8s`) finish or approvals await (toggleable in `/settings`).
 - **Tern Splits (`tern open`)**: Opens files from tool cards directly in a right-hand Tern split (`tern open --split right`) when the `tern` CLI is on `PATH`.
+- **Tern Restart & Session Restore**: Persists each `TERN_PANE` → ACP session binding under `~/.local/state/agyx/pane-sessions/`. Supports `-r`/`--resume <id>`, `--restore [id]`, and automatic restore when relaunched in an interrupted Tern pane (or automatically across Tern session daemon restarts with the bundled [`tern-plugin/agyx-restore`](tern-plugin/agyx-restore) host plugin).
 - **Automatic Non-Tern Fallback**: When launched in any terminal without Tern Surface Protocol support, `agyx` transparently execs the official `agy` CLI forwarding `--cwd`, `--add-dir`, `--agent`, `--model`, `--mode`, `--effort`, `--sandbox`/`--no-sandbox`, `-c`/`--conversation`, and initial prompt.
 
 ---
@@ -73,6 +74,20 @@ cargo install --path . --locked
 ```
 
 > Note: The repository is named `tern-agy` and compiles the `agyx` executable.
+
+### Auto-Restore Across Tern Daemon Restarts (Optional Plugin)
+
+Tern automatically relaunches `omp` and built-in `tern acp` panes after a session daemon restart, while standalone shell commands return to an idle shell. To have Tern automatically relaunch `agyx` panes into their previous ACP session after a daemon restart or crash, link or install the bundled host plugin:
+
+```sh
+# From a local clone:
+tern plugin link ./tern-plugin/agyx-restore
+
+# Or directly from GitHub:
+tern plugin install github.com/nanyuantingfeng/tern-agy/tern-plugin/agyx-restore
+```
+
+If you configure `agyx` as a Tern Agent Block command (`Settings › Agents › Default`), `agyx` also auto-restores interrupted pane sessions natively via `TERN_PANE` without extra flags. Pass `--new` to force a fresh session.
 
 ### First-Time Setup
 
@@ -115,7 +130,9 @@ cargo install --path . --locked
 ```sh
 agyx                                           # Start a new interactive session in the current folder
 agyx -c                                        # Resume the most recent session in this workspace
-agyx --conversation <session-id>               # Load a specific ACP session
+agyx --resume <session-id>                     # Load a specific ACP session (-r / --conversation)
+agyx --restore                                 # Restore this Tern pane's last session
+agyx --new                                     # Force a fresh session (skip Tern pane auto-restore)
 agyx --cwd /path/to/repo --add-dir ../shared   # Primary workspace + extra workspace roots
 agyx --model gemini-4-hydrogen --thinking high --mode plan
 agyx "Summarize recent changes in src/"        # Start interactively with an initial prompt
@@ -152,7 +169,9 @@ agyx --doctor                                  # Check agy and Tern prerequisite
 | `--max-fps <5-60>` | Cap native streaming frame rate (default: `25`) |
 | `--motion <auto\|full\|reduced>` | Override animation preference (`reduce` alias accepted) |
 | `-c`, `--continue` | Resume or load the most recent conversation in this workspace |
-| `--conversation <id>` | Resume or load a specific ACP conversation ID on startup |
+| `-r`, `--resume <id>`, `--conversation <id>` | Resume or load a specific ACP conversation ID on startup |
+| `--restore [id]` | Restore a specific ACP conversation ID, or the current Tern pane's last session |
+| `--new` | Force a fresh conversation even if the current Tern pane was interrupted |
 | `-i`, `--prompt-interactive <prompt>`, `[PROMPT]` | Submit an initial prompt automatically once connected |
 | `--doctor [--json]` | Verify local `agy` and Tern prerequisites without login or model calls |
 | `-V`, `--version` | Print installed `agyx` version |

@@ -102,6 +102,7 @@ pub struct AgentConnectOptions {
     pub agent_name: Option<String>,
     pub append_system_prompt: Option<String>,
     pub sandbox: bool,
+    pub initial_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -121,6 +122,9 @@ pub enum AcpEvent {
     ConnectionStage(ConnectionStage),
     Connected {
         session_id: String,
+        restored: bool,
+        replayed: bool,
+        restore_fallback: Option<String>,
         capabilities: AgentSessionCapabilities,
         prompt_capabilities: AgentPromptCapabilities,
         authentication: AgentAuthentication,
@@ -719,6 +723,7 @@ async fn run_connection_task(
     let elicit_wake = Arc::clone(&wake);
 
     let append_system_prompt = options.append_system_prompt.clone();
+    let initial_session_id = options.initial_session_id.clone();
     let cwd_for_conn = cwd.clone();
     let extra_dirs_for_conn = extra_dirs.clone();
     let conn_shared = Arc::clone(&shared);
@@ -1030,37 +1035,133 @@ async fn run_connection_task(
                 emit_inner(AcpEvent::Authentication(auth.clone()));
 
                 emit_inner(AcpEvent::ConnectionStage(ConnectionStage::OpeningSession));
-                let mut new_req = NewSessionRequest::new(cwd_for_conn.clone());
-                if caps.additional_directories && !extra_dirs_for_conn.is_empty() {
-                    new_req = new_req.additional_directories(extra_dirs_for_conn.clone());
-                }
-                if let Some(meta) = build_system_prompt_meta(
+                let meta_param = build_system_prompt_meta(
                     append_system_prompt.as_deref(),
                     caps.append_system_prompt,
-                ) {
-                    new_req = new_req.meta(meta);
-                }
-                let session = cx.send_request(new_req).block_task().await.map_err(|err| {
-                    let stderr = conn_shared.lock().unwrap().stderr_tail.clone();
-                    explain_error(&err.message, Some(err.code.into()), &stderr)
-                })?;
+                );
 
-                let session_id = session.session_id.0.to_string();
-                if session_id.is_empty() {
-                    return Err(
-                        "Invalid Antigravity ACP session/new response: missing sessionId."
-                            .to_string(),
-                    );
+                // If an initial session ID was requested (via --restore/--resume/--conversation
+                // or automatic Tern pane restore), load/resume it directly without creating a
+                // throwaway empty session first, falling back cleanly to session/new if missing.
+                let mut opened: Option<(String, Vec<SessionConfigOption>, Option<AccountTier>, bool)> =
+                    None;
+                let mut restore_fallback: Option<String> = None;
+
+                if let Some(target_sid) = initial_session_id.as_deref().filter(|s| !s.is_empty()) {
+                    if caps.load_session {
+                        {
+                            let mut st = conn_shared.lock().unwrap();
+                            st.pending_session = Some(PendingSession {
+                                target_id: Some(target_sid.to_string()),
+                                updates: Vec::new(),
+                            });
+                        }
+                        let mut load_req =
+                            LoadSessionRequest::new(target_sid.to_string(), cwd_for_conn.clone());
+                        if caps.additional_directories && !extra_dirs_for_conn.is_empty() {
+                            load_req =
+                                load_req.additional_directories(extra_dirs_for_conn.clone());
+                        }
+                        if let Some(meta) = meta_param.clone() {
+                            load_req = load_req.meta(meta);
+                        }
+                        match cx.send_request(load_req).block_task().await {
+                            Ok(resp) => {
+                                opened = Some((
+                                    target_sid.to_string(),
+                                    resp.config_options.unwrap_or_default(),
+                                    parse_tier(resp.meta.as_ref()),
+                                    true,
+                                ));
+                            }
+                            Err(err) => {
+                                restore_fallback = Some(err.message);
+                            }
+                        }
+                    } else if caps.resume_session {
+                        {
+                            let mut st = conn_shared.lock().unwrap();
+                            st.pending_session = Some(PendingSession {
+                                target_id: Some(target_sid.to_string()),
+                                updates: Vec::new(),
+                            });
+                        }
+                        let mut resume_req = ResumeSessionRequest::new(
+                            target_sid.to_string(),
+                            cwd_for_conn.clone(),
+                        );
+                        if caps.additional_directories && !extra_dirs_for_conn.is_empty() {
+                            resume_req =
+                                resume_req.additional_directories(extra_dirs_for_conn.clone());
+                        }
+                        if let Some(meta) = meta_param.clone() {
+                            resume_req = resume_req.meta(meta);
+                        }
+                        match cx.send_request(resume_req).block_task().await {
+                            Ok(resp) => {
+                                opened = Some((
+                                    target_sid.to_string(),
+                                    resp.config_options.unwrap_or_default(),
+                                    parse_tier(resp.meta.as_ref()),
+                                    true,
+                                ));
+                            }
+                            Err(err) => {
+                                restore_fallback = Some(err.message);
+                            }
+                        }
+                    }
                 }
-                let tier = parse_tier(session.meta.as_ref());
+
+                let (session_id, config_options, tier, restored) = match opened {
+                    Some(res) => res,
+                    None => {
+                        {
+                            let mut st = conn_shared.lock().unwrap();
+                            st.pending_session = Some(PendingSession {
+                                target_id: None,
+                                updates: Vec::new(),
+                            });
+                        }
+                        let mut new_req = NewSessionRequest::new(cwd_for_conn.clone());
+                        if caps.additional_directories && !extra_dirs_for_conn.is_empty() {
+                            new_req = new_req.additional_directories(extra_dirs_for_conn.clone());
+                        }
+                        if let Some(meta) = meta_param {
+                            new_req = new_req.meta(meta);
+                        }
+                        let session = cx.send_request(new_req).block_task().await.map_err(|err| {
+                            let stderr = conn_shared.lock().unwrap().stderr_tail.clone();
+                            explain_error(&err.message, Some(err.code.into()), &stderr)
+                        })?;
+                        let sid = session.session_id.0.to_string();
+                        if sid.is_empty() {
+                            return Err(
+                                "Invalid Antigravity ACP session/new response: missing sessionId."
+                                    .to_string(),
+                            );
+                        }
+                        (
+                            sid,
+                            session.config_options.unwrap_or_default(),
+                            parse_tier(session.meta.as_ref()),
+                            false,
+                        )
+                    }
+                };
+
                 let (committed_meta, staged_updates) = commit_session_state(
                     &conn_shared,
                     session_id.clone(),
-                    session.config_options.unwrap_or_default(),
+                    config_options,
                     tier,
                 );
+                let replayed = !staged_updates.is_empty();
                 emit_inner(AcpEvent::Connected {
                     session_id,
+                    restored,
+                    replayed,
+                    restore_fallback,
                     capabilities: caps,
                     prompt_capabilities: prompt_caps,
                     authentication: auth,

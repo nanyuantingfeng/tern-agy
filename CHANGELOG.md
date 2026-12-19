@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.4] - 2026-12-19
+
+### Added
+
+- Persist per-`TERN_PANE` ACP session bindings under `~/.local/state/agyx/pane-sessions/<pane_id>.json` with clean-exit vs. interrupted-exit tracking so `agyx` automatically restores its prior session when relaunched in an interrupted Tern pane ([e50097f](https://github.com/nanyuantingfeng/tern-agy/commit/e50097f)).
+- Add `-r` / `--resume <id>`, `--restore [id]`, and `--new` CLI flags and preserve non-session launch flags (`--model`, `--mode`, `--thinking`, `--no-sandbox`, `--add-dir`, etc.) for restoration ([e50097f](https://github.com/nanyuantingfeng/tern-agy/commit/e50097f)).
+- Bundle the optional [`tern-plugin/agyx-restore`](tern-plugin/agyx-restore) Tern host plugin to automatically relaunch active `agyx` shell panes with `--restore <sessionId>` after a Tern session daemon restart ([e50097f](https://github.com/nanyuantingfeng/tern-agy/commit/e50097f)).
+
+### Changed
+
+- Load or resume an initial ACP session directly after `initialize` instead of creating a throwaway empty `session/new` first, falling back gracefully to `session/new` if the previous session is no longer available ([e50097f](https://github.com/nanyuantingfeng/tern-agy/commit/e50097f)).
+
 ## [1.0.3] - 2026-12-16
 
 ### Fixed

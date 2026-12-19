@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.5] - 2026-12-19
+
+### Added
+
+- Support mid-turn interrupt-and-steer (`Alt+Enter` / `Ctrl+Enter` / `Cmd+Enter`, composer `Steer` button, and queue `Steer` / `Steer all` actions): cancels the active ACP turn and immediately dispatches the steering prompt once cancellation settles, preserving the prompt back to the queue if aborted or disconnected ([be96102](https://github.com/nanyuantingfeng/tern-agy/commit/be96102)).
+- Support batch queue delivery (`Batch all` default, switchable to `One-by-one` in `/settings` → **Queued follow-up delivery**) and explicit `Send all (N)` / `Steer all (N)` buttons in the queue strip and `/queue` modal, merging queued prompt texts in order and deduplicating attached files, directories, and images ([be96102](https://github.com/nanyuantingfeng/tern-agy/commit/be96102)).
+
 ## [1.0.4] - 2026-12-19
 
 ### Added

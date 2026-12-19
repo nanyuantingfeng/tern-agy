@@ -1,7 +1,7 @@
 schema = 1
 id = "agyx-restore"
 name = "agyx Session Restore"
-version = "1.0.4"
+version = "1.0.5"
 description = "Automatically relaunches agyx panes and restores their ACP sessions after a Tern daemon restart."
 icon = "refresh"
 host = "host.luau"

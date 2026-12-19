@@ -42,6 +42,14 @@ pub enum MotionPref {
     Reduced,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QueueDelivery {
+    #[default]
+    BatchAll,
+    OneByOne,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserPrefs {
@@ -71,6 +79,8 @@ pub struct UserPrefs {
     pub max_fps: u32,
     #[serde(default)]
     pub motion: MotionPref,
+    #[serde(default)]
+    pub queue_delivery: QueueDelivery,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,6 +115,7 @@ impl Default for UserPrefs {
             sandbox: true,
             max_fps: 25,
             motion: MotionPref::Auto,
+            queue_delivery: QueueDelivery::BatchAll,
             last_model: None,
             last_thinking: None,
         }
@@ -230,6 +241,7 @@ mod tests {
             max_fps: 120,
             composer_lines: 7,
             sandbox: false,
+            queue_delivery: QueueDelivery::OneByOne,
             last_model: Some("  gemini-4-neon  ".into()),
             ..UserPrefs::default()
         };
@@ -237,6 +249,7 @@ mod tests {
         assert_eq!(saved.max_fps, 60);
         assert_eq!(saved.composer_lines, 6);
         assert!(!saved.sandbox);
+        assert_eq!(saved.queue_delivery, QueueDelivery::OneByOne);
         assert_eq!(saved.last_model.as_deref(), Some("gemini-4-neon"));
         assert_eq!(store.load(), saved);
     }

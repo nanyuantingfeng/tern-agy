@@ -18,7 +18,7 @@ use crate::follow_up::{QuestionAnswerValue, QuestionFieldKind};
 use crate::model::{ToolStep, ToolStepCache};
 use crate::prefs::{
     DEFAULT_MODE_ID, DEFAULT_MODEL_ID, DEFAULT_THINKING_ID, DiffMode as DiffModePref, MotionPref,
-    ToolDisplay as ToolDisplayPref, TranscriptDensity, UserPrefs,
+    QueueDelivery, ToolDisplay as ToolDisplayPref, TranscriptDensity, UserPrefs,
 };
 use crate::state::{InspectTarget, Panel};
 use crate::ui_composer::DOCK_DRAFT_ID;
@@ -525,6 +525,10 @@ pub fn build_settings_sections(ctx: &RenderCtx<'_>) -> Vec<PrefsSection> {
         MotionPref::Full => "full",
         MotionPref::Reduced => "reduced",
     };
+    let queue_delivery_val = match prefs.queue_delivery {
+        QueueDelivery::BatchAll => "batch-all",
+        QueueDelivery::OneByOne => "one-by-one",
+    };
 
     vec![
         PrefsSection {
@@ -680,6 +684,21 @@ pub fn build_settings_sections(ctx: &RenderCtx<'_>) -> Vec<PrefsSection> {
                     control: Some(seg_choice(
                         motion_val,
                         &[("auto", "Auto"), ("full", "Full"), ("reduced", "Reduced")],
+                    )),
+                    ..PrefsRow::default()
+                },
+                PrefsRow {
+                    id: "queueDelivery".to_string(),
+                    label: Some("Queued follow-up delivery".to_string()),
+                    hint: Some(
+                        "Batch all combines queued prompts into a single turn when the current turn finishes; One-by-one sends them separately"
+                            .to_string(),
+                    ),
+                    changed: Some(prefs.queue_delivery != defaults.queue_delivery),
+                    default_label: Some("Batch all".to_string()),
+                    control: Some(seg_choice(
+                        queue_delivery_val,
+                        &[("batch-all", "Batch all"), ("one-by-one", "One-by-one")],
                     )),
                     ..PrefsRow::default()
                 },
@@ -2115,8 +2134,9 @@ fn render_help_panel(ctx: &RenderCtx<'_>) -> Node<Msg> {
 
 fn render_keys_panel(_ctx: &RenderCtx<'_>) -> Node<Msg> {
     let kv = ui::kv::<Msg>()
-        .item("Enter", "Send prompt (or select highlighted / or @ completion)")
-        .item("Shift+Enter / Alt+Enter", "Insert newline in composer")
+        .item("Enter", "Send prompt (while busy: queue; or select / or @ completion)")
+        .item("Alt+Enter", "Steer: interrupt active turn and send immediately")
+        .item("Shift+Enter", "Insert newline in composer")
         .item("Esc", "Close overlay, cancel active turn, or clear prompt")
         .item("Tab / Shift+Tab", "Complete /cmd, drill into @dir/, or cycle permission choices")
         .item("Ctrl+Y / Ctrl+N", "Allow once / Deny active permission request")
@@ -2180,7 +2200,20 @@ fn render_find_panel(ctx: &RenderCtx<'_>) -> Node<Msg> {
 }
 
 fn render_queue_panel(ctx: &RenderCtx<'_>) -> Node<Msg> {
+    let state = ctx.state;
     let queue = &ctx.session_state.queued_prompts;
+    let can_send = !state.busy
+        && ctx.has_agent
+        && !state.disconnected
+        && ctx.permissions.is_empty()
+        && !state.auth_busy;
+    let can_steer = state.busy
+        && !state.steering
+        && ctx.has_agent
+        && !state.disconnected
+        && ctx.permissions.is_empty()
+        && !state.auth_busy;
+
     let mut body = ui::col::<Msg>().gap(Gap::Xs);
     if queue.is_empty() {
         body = body.child(ui::text(spans![
@@ -2188,8 +2221,30 @@ fn render_queue_panel(ctx: &RenderCtx<'_>) -> Node<Msg> {
         ]));
     } else {
         for (idx, item) in queue.iter().enumerate() {
-            let preview = compact_single_line(&item.text, 64);
+            let trimmed = compact_single_line(&item.text, 64);
+            let preview = if trimmed.is_empty() {
+                format!("{} image(s)", item.images.len())
+            } else {
+                trimmed
+            };
             let mut btns = ui::row::<Msg>().gap(Gap::Xs);
+            if can_steer {
+                btns = btns.child(
+                    ui::button("Steer")
+                        .size(ButtonSize::Sm)
+                        .variant(ButtonVariant::Default)
+                        .icon("send")
+                        .title("Interrupt active turn and send this item now")
+                        .on_click(Msg::SteerQueued(idx)),
+                );
+            } else if idx == 0 && can_send {
+                btns = btns.child(
+                    ui::button("Send")
+                        .size(ButtonSize::Sm)
+                        .variant(ButtonVariant::Default)
+                        .on_click(Msg::SendQueuedHead),
+                );
+            }
             if idx > 0 {
                 btns = btns.child(
                     ui::button("Up")
@@ -2236,15 +2291,47 @@ fn render_queue_panel(ctx: &RenderCtx<'_>) -> Node<Msg> {
         }
     }
 
-    ui::overlay::<Msg>()
+    let mut ov = ui::overlay::<Msg>()
         .key("panel-queue")
         .anchor(Anchor::Center)
         .size(OverlaySize::Lg)
         .modal(true)
         .head("Queued Prompts")
         .end(close_button())
-        .child(body)
-        .into()
+        .child(body);
+
+    if !queue.is_empty() {
+        let mode_label = match state.user_prefs.queue_delivery {
+            QueueDelivery::BatchAll => "Auto-delivery: Batch all",
+            QueueDelivery::OneByOne => "Auto-delivery: One-by-one",
+        };
+        let mut foot = ui::row::<Msg>()
+            .justify(Justify::Between)
+            .align(Align::Center)
+            .gap(Gap::Sm)
+            .child(ui::text(spans![ui::span(mode_label).style(Token::Muted)]));
+        let mut actions = ui::row::<Msg>().gap(Gap::Xs);
+        if can_steer {
+            actions = actions.child(
+                ui::button(format!("Steer all ({})", queue.len()))
+                    .size(ButtonSize::Sm)
+                    .variant(ButtonVariant::Primary)
+                    .icon("send")
+                    .on_click(Msg::SteerAllQueued),
+            );
+        } else if can_send {
+            actions = actions.child(
+                ui::button(format!("Send all ({})", queue.len()))
+                    .size(ButtonSize::Sm)
+                    .variant(ButtonVariant::Primary)
+                    .on_click(Msg::SendAllQueued),
+            );
+        }
+        foot = foot.child(actions);
+        ov = ov.foot(foot);
+    }
+
+    ov.into()
 }
 
 fn render_rename_panel(ctx: &RenderCtx<'_>) -> Node<Msg> {

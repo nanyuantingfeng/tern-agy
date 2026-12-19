@@ -316,6 +316,9 @@ pub fn render_dock(ctx: &RenderCtx<'_>) -> Node<Msg> {
 
     // 3. Queued follow-up prompts strip
     if !st.queued_prompts.is_empty() {
+        let queue_len = st.queued_prompts.len();
+        let can_steer_queue =
+            state.busy && !state.steering && ctx.has_agent && !state.disconnected && permission.is_none() && !state.auth_busy;
         let mut qcol = ui::col::<Msg>()
             .key("queue")
             .prop("chatPart", "queue")
@@ -329,13 +332,53 @@ pub fn render_dock(ctx: &RenderCtx<'_>) -> Node<Msg> {
                 trimmed
             };
             let mut actions = ui::row::<Msg>().gap(Gap::Xs);
-            if idx == 0 && can_send_queue_head {
-                actions = actions.child(
-                    ui::button("Send")
-                        .size(ButtonSize::Sm)
-                        .variant(ButtonVariant::Primary)
-                        .on_click(Msg::SendQueuedHead),
-                );
+            if idx == 0 {
+                if can_send_queue_head {
+                    if queue_len > 1 {
+                        actions = actions
+                            .child(
+                                ui::button(format!("Send all ({queue_len})"))
+                                    .size(ButtonSize::Sm)
+                                    .variant(ButtonVariant::Primary)
+                                    .title("Combine and send all queued prompts in one turn")
+                                    .on_click(Msg::SendAllQueued),
+                            )
+                            .child(
+                                ui::button("Send #1")
+                                    .size(ButtonSize::Sm)
+                                    .variant(ButtonVariant::Quiet)
+                                    .title("Send only the first queued prompt")
+                                    .on_click(Msg::SendQueuedHead),
+                            );
+                    } else {
+                        actions = actions.child(
+                            ui::button("Send")
+                                .size(ButtonSize::Sm)
+                                .variant(ButtonVariant::Primary)
+                                .on_click(Msg::SendQueuedHead),
+                        );
+                    }
+                } else if can_steer_queue {
+                    if queue_len > 1 {
+                        actions = actions.child(
+                            ui::button(format!("Steer all ({queue_len})"))
+                                .size(ButtonSize::Sm)
+                                .variant(ButtonVariant::Primary)
+                                .icon("send")
+                                .title("Interrupt current turn and send all queued prompts together")
+                                .on_click(Msg::SteerAllQueued),
+                        );
+                    } else {
+                        actions = actions.child(
+                            ui::button("Steer")
+                                .size(ButtonSize::Sm)
+                                .variant(ButtonVariant::Primary)
+                                .icon("send")
+                                .title("Interrupt current turn and send this prompt now")
+                                .on_click(Msg::SteerQueued(0)),
+                        );
+                    }
+                }
             }
             actions = actions
                 .child(
@@ -350,7 +393,7 @@ pub fn render_dock(ctx: &RenderCtx<'_>) -> Node<Msg> {
                         .variant(ButtonVariant::Quiet)
                         .on_click(Msg::DropQueued(idx)),
                 );
-            if idx == 0 && st.queued_prompts.len() > 1 {
+            if idx == 0 && queue_len > 1 {
                 actions = actions.child(
                     ui::button("Manage")
                         .size(ButtonSize::Sm)
@@ -617,7 +660,7 @@ pub fn render_dock(ctx: &RenderCtx<'_>) -> Node<Msg> {
     let placeholder = if state.disconnected {
         "Use /account to sign in, or draft a message"
     } else if state.busy {
-        "Draft your next message"
+        "Draft follow-up (Enter queues · Alt+Enter steers)"
     } else {
         "Message Antigravity, / for commands, @ for files & dirs"
     };
@@ -815,17 +858,32 @@ pub fn render_dock(ctx: &RenderCtx<'_>) -> Node<Msg> {
         end_controls = end_controls.child(send_btn);
     } else if state.busy {
         if has_draft_content {
+            let mut steer_btn = ui::button("Steer")
+                .key("steer")
+                .size(ButtonSize::Sm)
+                .variant(ButtonVariant::Primary)
+                .icon("send")
+                .keys(["alt", "enter"])
+                .title("Interrupt current turn and send immediately (Alt+Enter)")
+                .on_click(Msg::SteerDraft);
+            if !can_queue {
+                steer_btn = steer_btn.disabled("Wait until ready");
+            }
             let mut q_btn = ui::button("Queue")
+                .key("queue-add")
                 .size(ButtonSize::Sm)
                 .variant(ButtonVariant::Default)
                 .icon("plus")
+                .title("Add to follow-up queue (Enter)")
                 .on_click(Msg::SendDraft);
             if !can_queue {
                 q_btn = q_btn.disabled("Wait until ready");
             }
-            end_controls = end_controls.child(q_btn);
+            end_controls = end_controls.child(steer_btn).child(q_btn);
         }
-        let mut stop_btn = ui::button(if state.cancelling {
+        let mut stop_btn = ui::button(if state.steering {
+            "Steering..."
+        } else if state.cancelling {
             "Stopping..."
         } else {
             "Stop"
@@ -835,7 +893,7 @@ pub fn render_dock(ctx: &RenderCtx<'_>) -> Node<Msg> {
         .icon("stop")
         .keys(["esc"])
         .on_click(Msg::StopTurn);
-        if state.cancelling {
+        if state.cancelling && !state.steering {
             stop_btn = stop_btn.disabled("Cancellation requested");
         }
         end_controls = end_controls.child(stop_btn);

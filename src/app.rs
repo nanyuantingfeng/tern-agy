@@ -58,11 +58,13 @@ use crate::permissions::{
 };
 use crate::prefs::{
     DEFAULT_MODEL_ID, DEFAULT_THINKING_ID, DiffMode as DiffModePref, MotionPref, PrefsStore,
-    ToolDisplay as ToolDisplayPref, TranscriptDensity, UserPrefs,
+    QueueDelivery, ToolDisplay as ToolDisplayPref, TranscriptDensity, UserPrefs,
 };
 use crate::reports::{OfficialReport, read_official_report};
 use crate::session_names::SessionNames;
-use crate::session_state::{DEFAULT_MAX_IN_MEMORY_CONVERSATIONS, SessionStateManager};
+use crate::session_state::{
+    DEFAULT_MAX_IN_MEMORY_CONVERSATIONS, QueuedPrompt, SessionStateManager, combine_queued_prompts,
+};
 use crate::state::{
     InspectTarget, Panel, ProgramStatusContext, ToastNotice, UiState, UnseenCompletion,
     WindowTitleContext, derive_program_status, derive_window_title,
@@ -175,6 +177,11 @@ pub fn run(mut session: Session<Msg>, cli: ParsedCliArgs) -> Result<(), String> 
     res
 }
 
+struct PendingSteer {
+    session_id: String,
+    payload: QueuedPrompt,
+}
+
 struct App {
     session: Session<Msg>,
     sf: Surface,
@@ -206,6 +213,7 @@ struct App {
 
     permissions: Vec<PermissionPromptEvent>,
     active_elicitation_id: Option<String>,
+    pending_steer: Option<PendingSteer>,
     startup_config_queue: VecDeque<(String, SessionConfigOptionValue)>,
     pending_initial_prompt: Option<String>,
     pending_continue_latest: bool,
@@ -321,6 +329,7 @@ impl App {
             has_waker,
             permissions: Vec::new(),
             active_elicitation_id: None,
+            pending_steer: None,
             startup_config_queue: VecDeque::new(),
             pending_initial_prompt,
             pending_continue_latest,
@@ -994,6 +1003,14 @@ impl App {
                 self.continue_startup_sequence();
             }
             AcpEvent::SessionChanged(session_id) => {
+                if self
+                    .pending_steer
+                    .as_ref()
+                    .is_some_and(|s| s.session_id != session_id)
+                {
+                    self.pending_steer = None;
+                    self.state.steering = false;
+                }
                 let evicted = self.sessions.switch_session(session_id.clone(), false);
                 if !evicted.is_empty() {
                     self.prune_unused_image_blobs();
@@ -1181,9 +1198,16 @@ impl App {
                 let was_cancelled = self.state.cancelling;
                 self.state.busy = false;
                 self.state.cancelling = false;
+                self.state.steering = false;
                 self.state.turn_started_at = None;
                 self.state.turn_stream_chars = 0;
                 self.state.turn_first_chunk_at = None;
+
+                let steer = self.pending_steer.take().filter(|s| {
+                    s.session_id == self.sessions.active_session_id()
+                        && self.has_agent
+                        && !self.state.disconnected
+                });
 
                 match result {
                     Ok(stop_reason) => {
@@ -1197,14 +1221,28 @@ impl App {
                             StopReason::Refusal => "Refused".to_string(),
                             _ => "Ready".to_string(),
                         };
+                        if let Some(steer) = steer {
+                            self.sync_osc_status();
+                            self.prepare_and_send_prompt(
+                                steer.payload.text,
+                                steer.payload.files,
+                                steer.payload.dirs,
+                                steer.payload.images,
+                            );
+                            self.prune_unused_image_blobs();
+                            return;
+                        }
                         if !self.pane_visible {
                             self.unseen_completion = Some(UnseenCompletion::Done);
                             self.notify_attention("Antigravity finished", &self.state.phase.clone());
                         }
                         self.sync_osc_status();
-                        // Automatically drain next queued prompt if turn completed normally.
+                        // Automatically drain queued prompts if turn completed normally.
                         if !aborted && !self.sessions.active().queued_prompts.is_empty() {
-                            self.send_queued_head();
+                            match self.state.user_prefs.queue_delivery {
+                                QueueDelivery::BatchAll => self.send_all_queued(),
+                                QueueDelivery::OneByOne => self.send_queued_head(),
+                            }
                         }
                     }
                     Err(err) => {
@@ -1213,6 +1251,17 @@ impl App {
                             .conversation_mut()
                             .notice(err.clone(), true, true, now);
                         self.state.phase = "Prompt failed".to_string();
+                        if let Some(steer) = steer {
+                            self.sync_osc_status();
+                            self.prepare_and_send_prompt(
+                                steer.payload.text,
+                                steer.payload.files,
+                                steer.payload.dirs,
+                                steer.payload.images,
+                            );
+                            self.prune_unused_image_blobs();
+                            return;
+                        }
                         if !self.pane_visible {
                             self.unseen_completion = Some(UnseenCompletion::Error);
                             self.notify_attention("Antigravity error", &err);
@@ -1365,6 +1414,12 @@ impl App {
                 self.state.connection_stage = None;
                 self.state.busy = false;
                 self.state.cancelling = false;
+                self.state.steering = false;
+                if let Some(steer) = self.pending_steer.take()
+                    && steer.session_id == self.sessions.active_session_id()
+                {
+                    self.sessions.enqueue_prompt_front(steer.payload);
+                }
                 self.state.disconnected = true;
                 self.state.phase = msg.clone();
                 self.sessions
@@ -1836,6 +1891,10 @@ impl App {
                     self.dirty = true;
                 }
             }
+            return;
+        }
+        if key.is("alt+enter") || key.is("ctrl+enter") || key.is("meta+enter") {
+            self.steer_current_draft();
             return;
         }
         if key.is("enter") {
@@ -2405,6 +2464,12 @@ impl App {
                     self.submit_current_draft();
                 }
             }
+            Msg::SteerDraft => {
+                if self.state.panel.is_some() {
+                    return;
+                }
+                self.steer_current_draft();
+            }
             Msg::StopTurn => {
                 self.cancel_active_turn();
             }
@@ -2583,6 +2648,18 @@ impl App {
             }
             Msg::SendQueuedHead => {
                 self.send_queued_head();
+            }
+            Msg::SendAllQueued => {
+                self.send_all_queued();
+                if matches!(self.state.panel, Some(Panel::Queue)) {
+                    self.close_panel();
+                }
+            }
+            Msg::SteerQueued(idx) => {
+                self.steer_queued(idx);
+            }
+            Msg::SteerAllQueued => {
+                self.steer_all_queued();
             }
             Msg::EditQueued(idx) => {
                 self.sessions.pull_queued_at(idx);
@@ -3201,6 +3278,14 @@ impl App {
                     };
                 }
             }
+            "queueDelivery" => {
+                if let Some(s) = value.as_str() {
+                    prefs.queue_delivery = match s {
+                        "one-by-one" => QueueDelivery::OneByOne,
+                        _ => QueueDelivery::BatchAll,
+                    };
+                }
+            }
             "showKeyLegend" => {
                 if let Some(b) = bool_val {
                     prefs.show_key_legend = b;
@@ -3337,13 +3422,26 @@ impl App {
     }
 
     fn cancel_active_turn(&mut self) {
-        if !self.state.busy || self.state.cancelling {
+        if let Some(steer) = self.pending_steer.take() {
+            self.state.steering = false;
+            if steer.session_id == self.sessions.active_session_id() {
+                self.sessions.enqueue_prompt_front(steer.payload);
+            }
+            self.set_toast("Cancelled steer; prompt kept in queue", None);
+        }
+        self.request_acp_cancel("Stopping");
+    }
+
+    fn request_acp_cancel(&mut self, phase: &str) {
+        if !self.state.busy {
             return;
         }
-        self.state.cancelling = true;
-        self.state.phase = "Stopping".to_string();
-        if let Some(acp) = &self.acp {
-            acp.cancel();
+        self.state.phase = phase.to_string();
+        if !self.state.cancelling {
+            self.state.cancelling = true;
+            if let Some(acp) = &self.acp {
+                acp.cancel();
+            }
         }
         self.sync_osc_status();
         self.dirty = true;
@@ -3793,13 +3891,128 @@ impl App {
         self.prune_unused_image_blobs();
     }
 
+    fn steer_current_draft(&mut self) {
+        if !self.state.busy {
+            self.submit_current_draft();
+            return;
+        }
+        let (is_empty, local_cmd) = {
+            let st = self.sessions.active();
+            let trimmed = st.draft.text.trim();
+            let has_attachments = !st.attached_files.is_empty()
+                || !st.attached_dirs.is_empty()
+                || !st.attached_images.is_empty();
+            if trimmed.is_empty() && !has_attachments {
+                (true, None)
+            } else if trimmed.starts_with('/') && !has_attachments {
+                let matched = resolve_command(trimmed, &self.cached_command_catalog)
+                    .and_then(|(cmd, args)| cmd.local.map(|local| (local, args)));
+                (false, matched)
+            } else {
+                (false, None)
+            }
+        };
+        if is_empty {
+            // If composer is empty while busy and follow-ups are already queued, steer with queue.
+            if !self.sessions.active().queued_prompts.is_empty() {
+                match self.state.user_prefs.queue_delivery {
+                    QueueDelivery::BatchAll => self.steer_all_queued(),
+                    QueueDelivery::OneByOne => self.steer_queued(0),
+                }
+            }
+            return;
+        }
+        if let Some((local, args)) = local_cmd {
+            self.sessions.clear_pending_draft_inputs();
+            self.prune_unused_image_blobs();
+            self.execute_local_command(local, &args);
+            return;
+        }
+        if !self.has_agent || self.state.disconnected {
+            self.set_toast("Antigravity is not connected", None);
+            return;
+        }
+        let (text, files, dirs, images) = self.sessions.take_pending_draft_inputs();
+        self.trigger_steer(QueuedPrompt {
+            id: "steer".to_string(),
+            text,
+            files,
+            dirs,
+            images,
+        });
+    }
+
+    fn trigger_steer(&mut self, payload: QueuedPrompt) {
+        if !self.has_agent || self.state.disconnected {
+            self.sessions.enqueue_prompt_front(payload);
+            self.set_toast("Antigravity is not connected", None);
+            return;
+        }
+        if !self.state.busy {
+            self.prepare_and_send_prompt(payload.text, payload.files, payload.dirs, payload.images);
+            self.prune_unused_image_blobs();
+            return;
+        }
+        let sid = self.sessions.active_session_id().to_string();
+        let merged = match self.pending_steer.take() {
+            Some(prev) if prev.session_id == sid => {
+                combine_queued_prompts(vec![prev.payload, payload]).unwrap_or_else(|| QueuedPrompt {
+                    id: "steer".to_string(),
+                    text: String::new(),
+                    files: Vec::new(),
+                    dirs: Vec::new(),
+                    images: Vec::new(),
+                })
+            }
+            _ => payload,
+        };
+        self.pending_steer = Some(PendingSteer {
+            session_id: sid,
+            payload: merged,
+        });
+        self.state.steering = true;
+        self.set_toast("Steering — interrupting current turn...", None);
+        self.request_acp_cancel("Steering");
+    }
+
     fn send_queued_head(&mut self) {
         if self.state.busy || !self.has_agent || self.state.disconnected {
             return;
         }
         if let Some(item) = self.sessions.drain_next_queued() {
             self.prepare_and_send_prompt(item.text, item.files, item.dirs, item.images);
+            self.prune_unused_image_blobs();
         }
+    }
+
+    fn send_all_queued(&mut self) {
+        if self.state.busy || !self.has_agent || self.state.disconnected {
+            return;
+        }
+        if let Some(item) = self.sessions.drain_all_queued() {
+            self.prepare_and_send_prompt(item.text, item.files, item.dirs, item.images);
+            self.prune_unused_image_blobs();
+        }
+    }
+
+    fn steer_queued(&mut self, idx: usize) {
+        let Some(item) = self.sessions.drop_queued_at(idx) else {
+            return;
+        };
+        if matches!(self.state.panel, Some(Panel::Queue)) {
+            self.close_panel();
+        }
+        self.trigger_steer(item);
+    }
+
+    fn steer_all_queued(&mut self) {
+        let Some(item) = self.sessions.drain_all_queued() else {
+            return;
+        };
+        if matches!(self.state.panel, Some(Panel::Queue)) {
+            self.close_panel();
+        }
+        self.trigger_steer(item);
     }
 
     fn prepare_and_send_prompt(

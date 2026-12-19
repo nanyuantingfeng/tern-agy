@@ -21,6 +21,7 @@ pub enum Msg {
     EditDraft(Edit),
     UndoDraft,
     SendDraft,
+    SteerDraft,
     StopTurn,
     Reconnect,
     RetryLastPrompt,
@@ -73,6 +74,9 @@ pub enum Msg {
 
     // Queue
     SendQueuedHead,
+    SendAllQueued,
+    SteerQueued(usize),
+    SteerAllQueued,
     EditQueued(usize),
     DropQueued(usize),
     MoveQueued {
@@ -976,5 +980,91 @@ Claude and GPT models Five Hour Limit Remaining 100%"
         let doc_off = Doc::from_view(render_view(&make_ctx(false))).expect("reconciles");
         let json_off = serde_json::to_string(&Doc::new().ops(&doc_off, "s0")).unwrap();
         assert!(!json_off.contains("\"click\":\"annotate\""));
+    }
+
+    #[test]
+    fn busy_composer_and_queue_render_steer_and_batch_actions() {
+        use crate::draft::Draft;
+        use crate::session_state::QueuedPrompt;
+
+        let mut state = UiState::new(UserPrefs::default());
+        state.busy = true;
+        let mut session_state = SessionUiState::new(
+            "sess-1",
+            Some(Draft {
+                text: "Wait, keep main.rs unchanged".into(),
+                cursor: 28,
+                anchor: None,
+            }),
+        );
+        session_state.queued_prompts.push(QueuedPrompt {
+            id: "q-1".into(),
+            text: "Add unit tests".into(),
+            files: Vec::new(),
+            dirs: Vec::new(),
+            images: Vec::new(),
+        });
+        session_state.queued_prompts.push(QueuedPrompt {
+            id: "q-2".into(),
+            text: "Update README".into(),
+            files: Vec::new(),
+            dirs: Vec::new(),
+            images: Vec::new(),
+        });
+        let session_names = HashMap::new();
+        let ignored_paths = HashSet::new();
+        let image_blobs = HashMap::new();
+        let cwd = Path::new("/tmp/agyx");
+
+        let render_json = |st: &UiState| -> String {
+            let ctx = RenderCtx {
+                state: st,
+                cwd,
+                executable: "agy",
+                sandbox_enabled: true,
+                agent_name: None,
+                additional_dirs: 0,
+                active_session_id: "sess-1",
+                has_agent: true,
+                capabilities: AgentSessionCapabilities::default(),
+                prompt_capabilities: AgentPromptCapabilities::default(),
+                entries: &[],
+                session_state: &session_state,
+                session_names: &session_names,
+                ignored_paths: &ignored_paths,
+                permissions: &[],
+                suggestions: &[],
+                at_matches: &[],
+                active_plan: None,
+                draft_budget: None,
+                agent_avatar_blob: None,
+                image_blobs: &image_blobs,
+                can_annotate_images: false,
+                layout: ResponsiveLayout::compute(120, 40),
+                now_ms: 1_200,
+                hud_age_ms: 0,
+                stream_rate: None,
+            };
+            let doc = Doc::from_view(render_view(&ctx)).expect("reconciles");
+            serde_json::to_string(&Doc::new().ops(&doc, "s0")).unwrap()
+        };
+
+        // Busy state shows Steer + Queue in composer bar and Steer all (2) on queue strip.
+        let json_busy = render_json(&state);
+        assert!(json_busy.contains("\"Steer\""));
+        assert!(json_busy.contains("\"Queue\""));
+        assert!(json_busy.contains("\"Steer all (2)\""));
+
+        // Idle state shows Send all (2) + Send #1 on queue strip.
+        state.busy = false;
+        let json_idle = render_json(&state);
+        assert!(json_idle.contains("\"Send all (2)\""));
+        assert!(json_idle.contains("\"Send #1\""));
+
+        // Settings panel exposes queueDelivery control defaulting to batch-all.
+        state.panel = Some(Panel::Settings);
+        let json_settings = render_json(&state);
+        assert!(json_settings.contains("\"queueDelivery\""));
+        assert!(json_settings.contains("\"batch-all\""));
     }
 }

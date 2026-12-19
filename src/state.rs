@@ -90,6 +90,7 @@ pub struct UiState {
     // Turn & operation locks
     pub busy: bool,
     pub cancelling: bool,
+    pub steering: bool,
     pub changing_config: bool,
     pub startup_syncing_config: bool,
     pub session_operation: Option<String>,
@@ -150,6 +151,7 @@ impl UiState {
             authentication_known: false,
             busy: false,
             cancelling: false,
+            steering: false,
             changing_config: false,
             startup_syncing_config: false,
             session_operation: None,

@@ -249,12 +249,26 @@ impl SessionStateManager {
         });
     }
 
+    pub fn enqueue_prompt_front(&mut self, item: QueuedPrompt) {
+        self.active_state.queued_prompts.insert(0, item);
+    }
+
     pub fn drain_next_queued(&mut self) -> Option<QueuedPrompt> {
         if self.active_state.queued_prompts.is_empty() {
             None
         } else {
             Some(self.active_state.queued_prompts.remove(0))
         }
+    }
+
+    /// Drains all queued prompts and merges them into a single prompt, preserving order
+    /// and deduplicating file, directory, and image attachments.
+    pub fn drain_all_queued(&mut self) -> Option<QueuedPrompt> {
+        if self.active_state.queued_prompts.is_empty() {
+            return None;
+        }
+        let items = std::mem::take(&mut self.active_state.queued_prompts);
+        combine_queued_prompts(items)
     }
 
     pub fn pull_queued_at(&mut self, idx: usize) -> Option<QueuedPrompt> {
@@ -413,6 +427,59 @@ impl SessionStateManager {
     }
 }
 
+/// Combines one or more queued prompts into a single prompt in order, deduplicating
+/// attached files, directories, and images (by path).
+pub fn combine_queued_prompts(items: Vec<QueuedPrompt>) -> Option<QueuedPrompt> {
+    if items.is_empty() {
+        return None;
+    }
+    if items.len() == 1 {
+        return items.into_iter().next();
+    }
+    let mut id = String::new();
+    let mut texts: Vec<String> = Vec::with_capacity(items.len());
+    let mut files: Vec<String> = Vec::new();
+    let mut seen_files = std::collections::HashSet::new();
+    let mut dirs: Vec<String> = Vec::new();
+    let mut seen_dirs = std::collections::HashSet::new();
+    let mut images: Vec<LoadedImageAttachment> = Vec::new();
+    let mut seen_images = std::collections::HashSet::new();
+
+    for item in items {
+        if id.is_empty() {
+            id = item.id;
+        }
+        let trimmed = item.text.trim();
+        if !trimmed.is_empty() {
+            texts.push(trimmed.to_string());
+        }
+        for f in item.files {
+            if seen_files.insert(f.clone()) {
+                files.push(f);
+            }
+        }
+        for d in item.dirs {
+            if seen_dirs.insert(d.clone()) {
+                dirs.push(d);
+            }
+        }
+        for mut img in item.images {
+            if seen_images.insert(img.path.clone()) {
+                img.index = Some(images.len() + 1);
+                images.push(img);
+            }
+        }
+    }
+
+    Some(QueuedPrompt {
+        id,
+        text: texts.join("\n\n---\n\n"),
+        files,
+        dirs,
+        images,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,5 +511,51 @@ mod tests {
         assert!(!evicted.contains(&"s3".to_string()));
         assert!(mgr.conversations.len() < 2);
         assert!(mgr.ui_states.len() < 2);
+    }
+
+    #[test]
+    fn drain_all_queued_merges_texts_and_deduplicates_attachments() {
+        let mut mgr = SessionStateManager::new(None, 4);
+        let img1 = LoadedImageAttachment {
+            path: "a.png".into(),
+            mime_type: "image/png".into(),
+            data: "AAAA".into(),
+            size: 3,
+            width: Some(10),
+            height: Some(10),
+            index: Some(1),
+        };
+        let img2 = LoadedImageAttachment {
+            path: "b.png".into(),
+            mime_type: "image/png".into(),
+            data: "BBBB".into(),
+            size: 3,
+            width: Some(10),
+            height: Some(10),
+            index: Some(1),
+        };
+        mgr.enqueue_prompt(
+            "First follow-up".into(),
+            vec!["src/a.rs".into(), "src/b.rs".into()],
+            vec!["src/".into()],
+            vec![img1.clone()],
+        );
+        mgr.enqueue_prompt(
+            "Second follow-up".into(),
+            vec!["src/b.rs".into(), "src/c.rs".into()],
+            vec!["src/".into(), "docs/".into()],
+            vec![img1, img2],
+        );
+
+        let merged = mgr.drain_all_queued().expect("merged batch");
+        assert!(mgr.active().queued_prompts.is_empty());
+        assert_eq!(merged.text, "First follow-up\n\n---\n\nSecond follow-up");
+        assert_eq!(merged.files, vec!["src/a.rs", "src/b.rs", "src/c.rs"]);
+        assert_eq!(merged.dirs, vec!["src/", "docs/"]);
+        assert_eq!(merged.images.len(), 2);
+        assert_eq!(merged.images[0].path, "a.png");
+        assert_eq!(merged.images[0].index, Some(1));
+        assert_eq!(merged.images[1].path, "b.png");
+        assert_eq!(merged.images[1].index, Some(2));
     }
 }

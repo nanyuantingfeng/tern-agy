@@ -237,6 +237,7 @@ struct App {
     last_title_session_id: String,
     last_title_conv_rev: u64,
     title_meta_dirty: bool,
+    last_rendered_stream_rate: Option<u64>,
     last_render_at: Instant,
     dirty: bool,
     force_focus_sync: bool,
@@ -351,6 +352,7 @@ impl App {
             last_title_session_id: String::new(),
             last_title_conv_rev: u64::MAX,
             title_meta_dirty: true,
+            last_rendered_stream_rate: None,
             last_render_at: Instant::now() - Duration::from_secs(1),
             dirty: true,
             force_focus_sync: true,
@@ -463,34 +465,58 @@ impl App {
             key_buf.clear();
             let _ = write!(&mut key_buf, "att:{}", img.path);
             if !self.image_blobs.contains_key(key_buf.as_str())
-                && let Ok(bytes) = BASE64.decode(&img.data)
+                && let Ok(bytes) = BASE64.decode(img.data.as_ref())
             {
                 missing.push((key_buf.clone(), bytes, img.mime_type.clone()));
             }
         }
-
-        let sid = self.sessions.active_session_id();
-        for entry in &self.sessions.conversation().entries {
-            if let TranscriptEntry::Message(m) = entry
-                && !m.images.is_empty()
-            {
-                for (i, img) in m.images.iter().enumerate() {
-                    key_buf.clear();
-                    let _ = write!(&mut key_buf, "{sid}:{}:img:{i}", m.id);
-                    if !self.image_blobs.contains_key(key_buf.as_str())
-                        && let Ok(bytes) = BASE64.decode(&img.data)
-                    {
-                        missing.push((key_buf.clone(), bytes, img.mime_type.clone()));
-                    }
-                }
-            }
-        }
-
         for (key, bytes, mime) in missing {
             if let Ok(blob_id) = self.session.blob(bytes, Some(&mime)) {
                 self.image_blobs.insert(key, blob_id);
             }
         }
+
+        if !self.sessions.conversation().has_pending_image_blobs() {
+            return;
+        }
+        let sid = self.sessions.active_session_id().to_string();
+        let mut any_remaining = false;
+        for entry in &mut self.sessions.conversation_mut().entries {
+            if let TranscriptEntry::Message(m) = entry
+                && !m.images.is_empty()
+            {
+                for (i, img) in m.images.iter_mut().enumerate() {
+                    if img.blob_id.is_some() {
+                        continue;
+                    }
+                    key_buf.clear();
+                    let _ = write!(&mut key_buf, "{sid}:{}:img:{i}", m.id);
+                    if let Some(existing_blob) = self.image_blobs.get(key_buf.as_str()).cloned() {
+                        img.blob_id = Some(existing_blob);
+                        img.data = String::new();
+                        continue;
+                    }
+                    if !img.data.is_empty()
+                        && let Ok(bytes) = BASE64.decode(&img.data)
+                    {
+                        match self.session.blob(bytes, Some(&img.mime_type)) {
+                            Ok(blob_id) => {
+                                self.image_blobs.insert(key_buf.clone(), blob_id.clone());
+                                img.blob_id = Some(blob_id);
+                                // Free the multi-MB base64 payload now that Tern owns the blob.
+                                img.data = String::new();
+                            }
+                            Err(_) => {
+                                any_remaining = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.sessions
+            .conversation_mut()
+            .set_pending_image_blobs(any_remaining);
     }
 
     fn set_toast(&mut self, text: impl Into<String>, sub: Option<String>) {
@@ -503,6 +529,22 @@ impl App {
 
     fn event_loop(&mut self) -> Result<(), String> {
         while !self.state.quitting && self.session.is_open(self.sf) {
+            // Tern clocks `elapsed` and `tool` live timers client-side, so when `!self.dirty`
+            // we only schedule a one-shot wakeup if initial streamed chunks arrived <400ms ago
+            // and the `ch/s` throughput badge has not unlocked yet.
+            let rate_unlock_wait = if !self.dirty
+                && self.state.busy
+                && self.state.turn_stream_chars > 0
+                && self.last_rendered_stream_rate.is_none()
+            {
+                self.state.turn_first_chunk_at.map(|first_ms| {
+                    let elapsed_ms = now_ms().saturating_sub(first_ms);
+                    Duration::from_millis(400u64.saturating_sub(elapsed_ms))
+                })
+            } else {
+                None
+            };
+
             let timeout = if self.dirty {
                 let elapsed = self.last_render_at.elapsed();
                 if elapsed >= self.min_frame_interval {
@@ -510,8 +552,8 @@ impl App {
                 } else {
                     self.min_frame_interval - elapsed
                 }
-            } else if self.state.busy || self.state.agent_connecting {
-                Duration::from_millis(120)
+            } else if let Some(wait) = rate_unlock_wait {
+                wait
             } else if self.has_waker {
                 Duration::from_secs(2)
             } else {
@@ -541,8 +583,13 @@ impl App {
                 if had_user_input || self.last_render_at.elapsed() >= self.min_frame_interval {
                     self.render_now(false);
                 }
-            } else if (self.state.busy || self.state.agent_connecting)
-                && self.last_render_at.elapsed() >= Duration::from_millis(250)
+            } else if self.state.busy
+                && self.state.turn_stream_chars > 0
+                && self.last_rendered_stream_rate.is_none()
+                && self
+                    .state
+                    .turn_first_chunk_at
+                    .is_some_and(|first_ms| now_ms().saturating_sub(first_ms) >= 400)
             {
                 self.render_now(false);
             }
@@ -766,6 +813,7 @@ impl App {
         let view = render_view(&ctx);
         let _ = self.session.render(self.sf, view);
         self.sync_focus();
+        self.last_rendered_stream_rate = stream_rate;
         self.last_render_at = Instant::now();
         self.dirty = false;
         if force_osc || self.last_osc_status.is_none() {
@@ -867,7 +915,7 @@ impl App {
                             title: preview.path.clone(),
                             subtitle: Some("Workspace file".to_string()),
                             target: InspectTarget::Text {
-                                text: preview.text,
+                                text: Arc::from(preview.text),
                                 truncated: preview.truncated,
                                 path: Some(preview.path),
                             },
@@ -880,7 +928,9 @@ impl App {
                         self.open_panel(Panel::Inspect {
                             title: preview.path.clone(),
                             subtitle: Some(format!("{} items", preview.total_count)),
-                            target: InspectTarget::Dir { preview },
+                            target: InspectTarget::Dir {
+                                preview: Arc::new(preview),
+                            },
                         });
                     }
                     Err(err) => self.set_toast(err, None),
@@ -946,7 +996,11 @@ impl App {
                 }
             }
             Event::Gone(_) => {
-                self.state.quitting = true;
+                // `Event::Gone` also fires when Tern evicts settled child node IDs under its
+                // retention budget; only exit when our surface itself is no longer open.
+                if !self.session.is_open(self.sf) {
+                    self.state.quitting = true;
+                }
             }
             _ => {}
         }
@@ -1324,6 +1378,21 @@ impl App {
                         } else {
                             self.state.listed_sessions = resp.sessions;
                             self.state.panel_selection = 0;
+                            let listed_ids: HashSet<&str> = self
+                                .state
+                                .listed_sessions
+                                .iter()
+                                .map(|s| s.session_id.0.as_ref())
+                                .collect();
+                            let sessions_ref = &self.sessions;
+                            self.session_names.retain(|k, _| {
+                                listed_ids.contains(k.as_str())
+                                    || sessions_ref.is_retained_session(k)
+                            });
+                            self.session_titles.retain(|k, _| {
+                                listed_ids.contains(k.as_str())
+                                    || sessions_ref.is_retained_session(k)
+                            });
                         }
                         self.state.next_sessions_cursor = resp.next_cursor;
                         self.state.sessions_loaded_at = now_ms();
@@ -1913,8 +1982,7 @@ impl App {
             };
             if at_edge {
                 let dir = if key.is("up") { -1 } else { 1 };
-                let history = self.sessions.user_prompt_history();
-                if self.sessions.step_prompt_history(&history, dir) {
+                if self.sessions.step_active_prompt_history(dir) {
                     self.dirty = true;
                     return;
                 }

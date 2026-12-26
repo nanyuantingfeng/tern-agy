@@ -9,12 +9,15 @@ use agent_client_protocol::schema::v1::{
 };
 use agent_client_protocol::schema::MaybeUndefined;
 
-use crate::ui_format::{CachedToolRender, build_cached_tool_render};
+use crate::ui_format::{
+    CachedToolRender, build_cached_tool_render_for_call, summarize_thought_topic,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineImage {
     pub data: String,
     pub mime_type: String,
+    pub blob_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,12 +36,50 @@ pub struct ChatMessage {
     pub images: Vec<InlineImage>,
 }
 
+/// Lazily populated per-`ThoughtEntry` topic summary cache, cleared when new chunks stream in.
+#[derive(Default)]
+pub struct ThoughtCache {
+    topic_68: OnceLock<Option<String>>,
+}
+
+impl std::fmt::Debug for ThoughtCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ThoughtCache")
+            .field("populated", &self.topic_68.get().is_some())
+            .finish()
+    }
+}
+
+impl Clone for ThoughtCache {
+    fn clone(&self) -> Self {
+        let next = OnceLock::new();
+        if let Some(existing) = self.topic_68.get() {
+            let _ = next.set(existing.clone());
+        }
+        Self { topic_68: next }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ThoughtEntry {
     pub id: String,
     pub text: String,
     pub started_at: u64,
     pub ended_at: Option<u64>,
+    pub cache: ThoughtCache,
+}
+
+impl ThoughtEntry {
+    pub fn invalidate_cache(&mut self) {
+        self.cache = ThoughtCache::default();
+    }
+
+    pub fn cached_topic(&self) -> Option<&str> {
+        self.cache
+            .topic_68
+            .get_or_init(|| summarize_thought_topic(&self.text, 68))
+            .as_deref()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +94,22 @@ pub enum ToolApproval {
 #[derive(Default)]
 pub struct ToolStepCache {
     inner: OnceLock<Arc<CachedToolRender>>,
+}
+
+impl ToolStepCache {
+    pub fn get_or_build<'a, F>(&self, cwd: &Path, get_call: F) -> Arc<CachedToolRender>
+    where
+        F: FnOnce() -> &'a ToolCallUpdate,
+    {
+        if let Some(cached) = self.inner.get()
+            && cached.cwd == cwd
+        {
+            return Arc::clone(cached);
+        }
+        let built = Arc::new(build_cached_tool_render_for_call(get_call(), cwd));
+        let _ = self.inner.set(Arc::clone(&built));
+        built
+    }
 }
 
 impl std::fmt::Debug for ToolStepCache {
@@ -76,7 +133,7 @@ impl Clone for ToolStepCache {
 #[derive(Debug, Clone)]
 pub struct ToolStep {
     pub id: String,
-    pub call: ToolCallUpdate,
+    pub call: Arc<ToolCallUpdate>,
     pub approved: Option<ToolApproval>,
     pub started_at: Option<u64>,
     pub ended_at: Option<u64>,
@@ -89,14 +146,7 @@ impl ToolStep {
     }
 
     pub fn cached_render(&self, cwd: &Path) -> Arc<CachedToolRender> {
-        if let Some(cached) = self.cache.inner.get()
-            && cached.cwd == cwd
-        {
-            return Arc::clone(cached);
-        }
-        let built = Arc::new(build_cached_tool_render(self, cwd));
-        let _ = self.cache.inner.set(Arc::clone(&built));
-        built
+        self.cache.get_or_build(cwd, || &self.call)
     }
 }
 
@@ -181,6 +231,7 @@ pub struct Conversation {
     compactions: HashMap<String, usize>,
     plan_index: Option<usize>,
     active_thought_index: Option<usize>,
+    pending_image_blobs: bool,
     sequence: u64,
     revision: u64,
 }
@@ -201,6 +252,14 @@ impl Conversation {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn has_pending_image_blobs(&self) -> bool {
+        self.pending_image_blobs
+    }
+
+    pub fn set_pending_image_blobs(&mut self, pending: bool) {
+        self.pending_image_blobs = pending;
     }
 
     pub fn current_plan(&self) -> Option<&AgentPlan> {
@@ -239,7 +298,9 @@ impl Conversation {
                     None | Some(ToolCallStatus::Pending) | Some(ToolCallStatus::InProgress)
                 );
                 if active {
-                    step.call.fields.status = Some(if aborted {
+                    // Drop cached render reference first so `Arc::make_mut` mutates in place.
+                    step.invalidate_cache();
+                    Arc::make_mut(&mut step.call).fields.status = Some(if aborted {
                         ToolCallStatus::Failed
                     } else {
                         ToolCallStatus::Completed
@@ -247,7 +308,6 @@ impl Conversation {
                     if step.started_at.is_some() && step.ended_at.is_none() {
                         step.ended_at = Some(now_ms);
                     }
-                    step.invalidate_cache();
                     changed = true;
                 }
             }
@@ -320,10 +380,10 @@ impl Conversation {
             let idx = self.entries.len();
             self.entries.push(TranscriptEntry::Tool(Box::new(ToolStep {
                 id,
-                call: ToolCallUpdate::new(
+                call: Arc::new(ToolCallUpdate::new(
                     update.tool_call_id.clone(),
                     agent_client_protocol::schema::v1::ToolCallUpdateFields::new(),
-                ),
+                )),
                 approved: None,
                 started_at: initial_active.then_some(now_ms),
                 ended_at: None,
@@ -334,8 +394,11 @@ impl Conversation {
         };
 
         if let Some(TranscriptEntry::Tool(step)) = self.entries.get_mut(idx) {
+            // Invalidate render cache before `Arc::make_mut` so `strong_count` returns to 1
+            // and fields mutate in place without cloning large diffs or tool outputs.
+            step.invalidate_cache();
             let src = update.fields;
-            let dst = &mut step.call.fields;
+            let dst = &mut Arc::make_mut(&mut step.call).fields;
             if let Some(title) = src.title {
                 dst.title = Some(title);
             }
@@ -369,7 +432,6 @@ impl Conversation {
             {
                 step.ended_at = Some(now_ms);
             }
-            step.invalidate_cache();
         }
         self.touch();
         idx
@@ -411,6 +473,7 @@ impl Conversation {
                         text: String::new(),
                         started_at: now_ms,
                         ended_at: None,
+                        cache: ThoughtCache::default(),
                     }));
                     self.active_thought_index = Some(idx);
                 }
@@ -418,6 +481,7 @@ impl Conversation {
                     && let Some(TranscriptEntry::Thought(thought)) = self.entries.get_mut(idx)
                 {
                     thought.text.push_str(&text);
+                    thought.invalidate_cache();
                 }
                 self.touch();
             }
@@ -476,7 +540,9 @@ impl Conversation {
                         msg.images.push(InlineImage {
                             data: img.data.clone(),
                             mime_type: img.mime_type.clone(),
+                            blob_id: None,
                         });
+                        self.pending_image_blobs = true;
                     } else {
                         let text = content_text_cow(&chunk.content);
                         if role == MessageRole::Agent {
@@ -723,5 +789,94 @@ mod tests {
         assert_eq!(c1, 6);
         assert_eq!(c2, 2);
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn tool_step_shares_call_arc_with_cache_and_mutates_in_place_on_upsert() {
+        use agent_client_protocol::schema::v1::{ToolCallId, ToolCallUpdateFields};
+        use std::path::Path;
+
+        let cwd = Path::new("/tmp/workspace");
+        let mut conv = Conversation::new();
+        let idx = conv.upsert_tool(
+            ToolCallUpdate::new(
+                ToolCallId::new("tc-arc"),
+                ToolCallUpdateFields::new()
+                    .name("edit_file")
+                    .title("Patch file")
+                    .status(ToolCallStatus::InProgress),
+            ),
+            100,
+        );
+
+        let (call_ptr_before, render) = match &conv.entries[idx] {
+            TranscriptEntry::Tool(step) => {
+                let r = step.cached_render(cwd);
+                // Populating `CachedToolRender` must not clone or retain a second `ToolCallUpdate`.
+                assert_eq!(Arc::strong_count(&step.call), 1);
+                (Arc::as_ptr(&step.call), r)
+            }
+            _ => panic!("expected tool"),
+        };
+        // Even while an external caller (e.g. `InspectTarget::Tool`) holds `render`,
+        // `upsert_tool` mutates `step.call` in place without cloning `ToolCallUpdate`.
+        conv.upsert_tool(
+            ToolCallUpdate::new(
+                ToolCallId::new("tc-arc"),
+                ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+            ),
+            200,
+        );
+        drop(render);
+        match &conv.entries[idx] {
+            TranscriptEntry::Tool(step) => {
+                assert_eq!(Arc::strong_count(&step.call), 1);
+                assert_eq!(Arc::as_ptr(&step.call), call_ptr_before);
+            }
+            _ => panic!("expected tool"),
+        }
+    }
+
+    #[test]
+    fn thought_topic_cache_invalidates_on_new_chunks_and_tracks_pending_images() {
+        use agent_client_protocol::schema::v1::ImageContent;
+
+        let mut conv = Conversation::new();
+        assert!(!conv.has_pending_image_blobs());
+
+        conv.update(
+            &SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("**Initial heading**\ndetails\n"),
+            ))),
+            100,
+            None,
+        );
+        match &conv.entries[0] {
+            TranscriptEntry::Thought(t) => assert_eq!(t.cached_topic(), Some("Initial heading")),
+            _ => panic!("expected thought"),
+        }
+
+        conv.update(
+            &SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("**Updated heading**\nmore"),
+            ))),
+            150,
+            None,
+        );
+        match &conv.entries[0] {
+            TranscriptEntry::Thought(t) => assert_eq!(t.cached_topic(), Some("Updated heading")),
+            _ => panic!("expected thought"),
+        }
+
+        conv.update(
+            &SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Image(
+                ImageContent::new("QUFBQQ==", "image/png"),
+            ))),
+            200,
+            None,
+        );
+        assert!(conv.has_pending_image_blobs());
+        conv.set_pending_image_blobs(false);
+        assert!(!conv.has_pending_image_blobs());
     }
 }

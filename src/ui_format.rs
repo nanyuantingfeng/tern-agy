@@ -13,7 +13,7 @@ use regex::Regex;
 
 use crate::context_budget::format_compact_tokens;
 use crate::model::{
-    AgentPlan, MessageRole, ToolStep, TranscriptEntry, content_text, content_text_cow,
+    AgentPlan, MessageRole, TranscriptEntry, content_text, content_text_cow,
 };
 use crate::reports::QuotaRow;
 
@@ -42,7 +42,6 @@ pub struct CachedToolRender {
     pub diffs: Vec<CachedToolDiff>,
     pub body_previews: Vec<String>,
     pub fallback_raw_input_json: Option<String>,
-    pub call: Arc<ToolCallUpdate>,
 }
 
 #[derive(Debug, Clone)]
@@ -1017,13 +1016,16 @@ fn summarize_tool_call_with_diff(
     }
 }
 
-pub fn build_cached_tool_render(step: &ToolStep, cwd: &Path) -> CachedToolRender {
+pub fn build_cached_tool_render_for_call(
+    call: &ToolCallUpdate,
+    cwd: &Path,
+) -> CachedToolRender {
     let mut diffs = Vec::new();
     let mut total_added = 0usize;
     let mut total_removed = 0usize;
     let mut has_diff = false;
 
-    if let Some(contents) = &step.call.fields.content {
+    if let Some(contents) = &call.fields.content {
         for (idx, item) in contents.iter().enumerate() {
             if let ToolCallContent::Diff(d) = item {
                 has_diff = true;
@@ -1049,14 +1051,14 @@ pub fn build_cached_tool_render(step: &ToolStep, cwd: &Path) -> CachedToolRender
     }
 
     let summary = summarize_tool_call_with_diff(
-        &step.call,
+        call,
         cwd,
         has_diff,
         total_added,
         total_removed,
     );
 
-    let body_previews: Vec<String> = format_tool_body_text(step)
+    let body_previews: Vec<String> = format_tool_body_text_for_call(call)
         .into_iter()
         .map(|text| {
             let mut lines = text.lines();
@@ -1081,8 +1083,7 @@ pub fn build_cached_tool_render(step: &ToolStep, cwd: &Path) -> CachedToolRender
         && body_previews.is_empty()
         && !command_shown_in_header
     {
-        step.call
-            .fields
+        call.fields
             .raw_input
             .as_ref()
             .and_then(|raw_in| serde_json::to_string_pretty(raw_in).ok())
@@ -1096,7 +1097,6 @@ pub fn build_cached_tool_render(step: &ToolStep, cwd: &Path) -> CachedToolRender
         diffs,
         body_previews,
         fallback_raw_input_json,
-        call: Arc::new(step.call.clone()),
     }
 }
 
@@ -1476,9 +1476,9 @@ pub fn export_transcript_json(entries: &[TranscriptEntry], session_id: &str) -> 
     .unwrap_or_else(|_| "{}".to_string())
 }
 
-pub fn format_tool_body_text(step: &ToolStep) -> Vec<String> {
+pub fn format_tool_body_text_for_call(call: &ToolCallUpdate) -> Vec<String> {
     let mut blocks = Vec::new();
-    if let Some(contents) = &step.call.fields.content {
+    if let Some(contents) = &call.fields.content {
         for item in contents {
             match item {
                 ToolCallContent::Content(c) => {
@@ -1496,7 +1496,7 @@ pub fn format_tool_body_text(step: &ToolStep) -> Vec<String> {
         }
     }
     if blocks.is_empty()
-        && let Some(raw_output) = &step.call.fields.raw_output
+        && let Some(raw_output) = &call.fields.raw_output
     {
         if let Some(s) = raw_output.as_str() {
             if !s.trim().is_empty() {
@@ -1626,7 +1626,7 @@ mod tests {
 
     #[test]
     fn search_transcript_matches_case_insensitively_across_unicode_and_tools() {
-        use crate::model::{ChatMessage, ToolStepCache};
+        use crate::model::{ChatMessage, ToolStep, ToolStepCache};
         use agent_client_protocol::schema::v1::{
             Diff, ToolCallId, ToolCallUpdateFields,
         };
@@ -1642,7 +1642,7 @@ mod tests {
             }),
             TranscriptEntry::Tool(Box::new(ToolStep {
                 id: "t1".into(),
-                call: ToolCallUpdate::new(
+                call: Arc::new(ToolCallUpdate::new(
                     ToolCallId::new("tc-1"),
                     ToolCallUpdateFields::new()
                         .title("Edit file")
@@ -1650,7 +1650,7 @@ mod tests {
                             Diff::new("src/App.rs", "fn FixMemoryLeak() {}\n")
                                 .old_text("fn old() {}\n"),
                         )]),
-                ),
+                )),
                 approved: None,
                 started_at: None,
                 ended_at: None,

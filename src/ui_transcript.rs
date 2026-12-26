@@ -17,7 +17,7 @@ use crate::state::InspectTarget;
 use crate::ui::{Msg, RenderCtx};
 use crate::ui_format::{
     CachedToolRender, TranscriptDisplayItem, format_duration_ms,
-    partition_transcript_display_items, summarize_thought_topic,
+    partition_transcript_display_items,
 };
 
 pub fn startup_stage_label(stage: Option<ConnectionStage>, fallback_phase: &str) -> String {
@@ -242,12 +242,15 @@ fn render_entry(
                     .tone(Tone::User);
 
                 for (idx, img) in msg.images.iter().enumerate() {
-                    let scoped_key = format!("{}:{}:img:{idx}", ctx.active_session_id, msg.id);
-                    let blob_id = ctx
-                        .image_blobs
-                        .get(&scoped_key)
-                        .or_else(|| ctx.image_blobs.get(&format!("{}:img:{idx}", msg.id)));
-                    if let Some(blob_id) = blob_id {
+                    let fallback_blob = if img.blob_id.is_none() {
+                        let scoped_key = format!("{}:{}:img:{idx}", ctx.active_session_id, msg.id);
+                        ctx.image_blobs
+                            .get(&scoped_key)
+                            .or_else(|| ctx.image_blobs.get(&format!("{}:img:{idx}", msg.id)))
+                    } else {
+                        None
+                    };
+                    if let Some(blob_id) = img.blob_id.as_ref().or(fallback_blob) {
                         card = card.child(
                             ui::image()
                                 .key(format!("img-{idx}"))
@@ -278,12 +281,15 @@ fn render_entry(
                     .gap(Gap::Xs);
 
                 for (idx, img) in msg.images.iter().enumerate() {
-                    let scoped_key = format!("{}:{}:img:{idx}", ctx.active_session_id, msg.id);
-                    let blob_id = ctx
-                        .image_blobs
-                        .get(&scoped_key)
-                        .or_else(|| ctx.image_blobs.get(&format!("{}:img:{idx}", msg.id)));
-                    if let Some(blob_id) = blob_id {
+                    let fallback_blob = if img.blob_id.is_none() {
+                        let scoped_key = format!("{}:{}:img:{idx}", ctx.active_session_id, msg.id);
+                        ctx.image_blobs
+                            .get(&scoped_key)
+                            .or_else(|| ctx.image_blobs.get(&format!("{}:img:{idx}", msg.id)))
+                    } else {
+                        None
+                    };
+                    if let Some(blob_id) = img.blob_id.as_ref().or(fallback_blob) {
                         col = col.child(
                             ui::image()
                                 .key(format!("img-{idx}"))
@@ -318,7 +324,7 @@ fn render_entry(
                 .ended_at
                 .unwrap_or(ctx.now_ms)
                 .saturating_sub(thought.started_at);
-            let topic = summarize_thought_topic(&thought.text, 68);
+            let topic = thought.cached_topic();
             let elapsed_text = format_duration_ms(elapsed);
             let head_spans = if running {
                 match topic {
@@ -563,17 +569,8 @@ fn render_tool_step(ctx: &RenderCtx<'_>, step: &ToolStep, recent: bool) -> Node<
     node.into()
 }
 
-pub fn render_tool_body_nodes(
-    step: &ToolStep,
-    cwd: &std::path::Path,
-    diff_mode_pref: DiffModePref,
-) -> Vec<Node<Msg>> {
-    let cached = step.cached_render(cwd);
-    render_cached_tool_body_nodes(&cached, diff_mode_pref)
-}
-
 pub fn render_cached_tool_body_nodes(
-    cached: &CachedToolRender,
+    cached: &Arc<CachedToolRender>,
     diff_mode_pref: DiffModePref,
 ) -> Vec<Node<Msg>> {
     let mut children: Vec<Node<Msg>> = Vec::new();
@@ -660,7 +657,7 @@ pub fn render_cached_tool_body_nodes(
                 title: summary.title.clone(),
                 subtitle: summary.target.clone(),
                 target: InspectTarget::Tool {
-                    call: Arc::clone(&cached.call),
+                    render: Arc::clone(cached),
                 },
             }),
     );

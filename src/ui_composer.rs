@@ -16,13 +16,13 @@ use crate::context_budget::{DraftBudgetLevel, format_compact_tokens};
 use crate::files::{
     INLINE_IMAGE_GLYPH, WorkspaceEntryKind, extract_inline_reference_decor, image_mime_type,
 };
-use crate::model::{ToolStep, ToolStepCache, TranscriptEntry};
+use crate::model::TranscriptEntry;
 use crate::permissions::{ApprovalAction, build_approval_choices};
 use crate::state::{InspectTarget, Panel};
 use crate::ui_transcript::{render_cached_tool_body_nodes, startup_stage_label};
 use crate::ui::{Msg, RenderCtx};
 use crate::ui_format::{
-    compact_single_line, format_context_usage, format_plan_summary, summarize_thought_topic,
+    compact_single_line, format_context_usage, format_plan_summary, truncate_chars,
 };
 
 pub const DOCK_DRAFT_ID: &str = "dock.composer-shell.composer.draft";
@@ -46,8 +46,8 @@ fn live_task_label(ctx: &RenderCtx<'_>) -> String {
     if let Some(last) = ctx.entries.last() {
         match last {
             TranscriptEntry::Thought(t) if t.ended_at.is_none() => {
-                if let Some(topic) = summarize_thought_topic(&t.text, 52) {
-                    return format!("Thinking · {topic}");
+                if let Some(topic) = t.cached_topic() {
+                    return format!("Thinking · {}", truncate_chars(topic, 52));
                 }
                 return "Thinking".to_string();
             }
@@ -197,19 +197,10 @@ pub fn render_dock(ctx: &RenderCtx<'_>) -> Node<Msg> {
     // backed by the server's allow optionId when the server only offers AllowOnce; Tab selects,
     // Ctrl+Y approves selected, Ctrl+N denies; Enter NEVER approves)
     if let Some(perm) = permission {
-        let approval_call = &perm.request.tool_call;
         let choices = build_approval_choices(&perm.request, ctx.cwd);
         let selected_idx = state.approval_choice.min(choices.len().saturating_sub(1));
 
-        let dummy_step = ToolStep {
-            id: format!("approval-{}", perm.id),
-            call: approval_call.clone(),
-            approved: None,
-            started_at: None,
-            ended_at: None,
-            cache: ToolStepCache::default(),
-        };
-        let cached = dummy_step.cached_render(ctx.cwd);
+        let cached = perm.cached_render(ctx.cwd);
         let summary = &cached.summary;
         let body_nodes = render_cached_tool_body_nodes(&cached, state.user_prefs.diff_mode);
 

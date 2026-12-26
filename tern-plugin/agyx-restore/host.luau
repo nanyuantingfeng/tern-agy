@@ -9,6 +9,7 @@ local MAX_KV_ENTRIES = 128
 
 local pending_restore = {}
 local claimed_records = {}
+local active_cache = nil
 
 local function trim(s)
 	if type(s) ~= "string" then
@@ -146,11 +147,16 @@ local function detect_agyx_program(line)
 end
 
 local function load_active_kv()
+	if active_cache ~= nil then
+		return active_cache
+	end
 	local ok, data = pcall(tern.kv.get, "active")
 	if not ok or type(data) ~= "table" then
-		return {}
+		active_cache = {}
+	else
+		active_cache = data
 	end
-	return data
+	return active_cache
 end
 
 local function save_active_kv(map)
@@ -176,6 +182,7 @@ local function save_active_kv(map)
 			map[entries[i].key] = nil
 		end
 	end
+	active_cache = map
 	pcall(tern.kv.set, "active", map)
 end
 

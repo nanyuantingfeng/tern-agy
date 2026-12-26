@@ -3,7 +3,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use agent_client_protocol::schema::v1::{SessionInfo, ToolCallUpdate};
+use agent_client_protocol::schema::v1::SessionInfo;
 use tern_sdk::ui::Hunk;
 
 use crate::acp::{AgentAuthentication, AgentMetadata, ConnectionStage};
@@ -15,6 +15,7 @@ use crate::tern_window::{
     ProgramStatusBlockedKind, ProgramStatusReport, ProgramStatusState,
 };
 use crate::reports::{QuotaRow, parse_quota_report};
+use crate::ui_format::CachedToolRender;
 
 #[derive(Debug, Clone)]
 pub struct ToastNotice {
@@ -25,7 +26,7 @@ pub struct ToastNotice {
 #[derive(Debug, Clone)]
 pub enum InspectTarget {
     Text {
-        text: String,
+        text: Arc<str>,
         truncated: bool,
         path: Option<String>,
     },
@@ -34,7 +35,7 @@ pub enum InspectTarget {
         hunks: Arc<Vec<Hunk>>,
     },
     Dir {
-        preview: DirectoryPreview,
+        preview: Arc<DirectoryPreview>,
     },
     ImageBlob {
         blob_id: String,
@@ -42,7 +43,7 @@ pub enum InspectTarget {
         name: String,
     },
     Tool {
-        call: Arc<ToolCallUpdate>,
+        render: Arc<CachedToolRender>,
     },
 }
 

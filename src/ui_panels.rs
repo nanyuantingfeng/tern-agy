@@ -15,14 +15,13 @@ use crate::commands::{
     filter_commands, find_mode_option, find_model_option, find_thinking_option,
 };
 use crate::follow_up::{QuestionAnswerValue, QuestionFieldKind};
-use crate::model::{ToolStep, ToolStepCache};
 use crate::prefs::{
     DEFAULT_MODE_ID, DEFAULT_MODEL_ID, DEFAULT_THINKING_ID, DiffMode as DiffModePref, MotionPref,
     QueueDelivery, ToolDisplay as ToolDisplayPref, TranscriptDensity, UserPrefs,
 };
 use crate::state::{InspectTarget, Panel};
 use crate::ui_composer::DOCK_DRAFT_ID;
-use crate::ui_transcript::render_tool_body_nodes;
+use crate::ui_transcript::render_cached_tool_body_nodes;
 use crate::ui::{Msg, RenderCtx};
 use crate::ui_format::{
     ContextUsageSummary, QuotaSummary, compact_single_line, format_commas,
@@ -2387,7 +2386,7 @@ fn render_inspect_panel(
             truncated,
             path,
         } => {
-            let mut code = ui::code(text.clone()).numbers(true).wrap(true);
+            let mut code = ui::code(text.as_ref().to_string()).numbers(true).wrap(true);
             if let Some(p) = path {
                 code = code.path(p.clone());
             }
@@ -2433,16 +2432,8 @@ fn render_inspect_panel(
                     .alt(format!("{name} ({mime_type})")),
             );
         }
-        InspectTarget::Tool { call } => {
-            let step = ToolStep {
-                id: "inspect-tool".to_string(),
-                call: (**call).clone(),
-                approved: None,
-                started_at: None,
-                ended_at: None,
-                cache: ToolStepCache::default(),
-            };
-            for child in render_tool_body_nodes(&step, ctx.cwd, ctx.state.user_prefs.diff_mode) {
+        InspectTarget::Tool { render } => {
+            for child in render_cached_tool_body_nodes(render, ctx.state.user_prefs.diff_mode) {
                 scroll = scroll.child(child);
             }
         }

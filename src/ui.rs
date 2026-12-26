@@ -483,6 +483,7 @@ Claude Sonnet      Medium   40%         2099-01-01 02:00 UTC
         let perm = PermissionPromptEvent {
             id: "perm-1".to_string(),
             request: req,
+            render_cache: Default::default(),
         };
 
         let mut state = UiState::new(UserPrefs::default());
@@ -569,6 +570,7 @@ Claude Sonnet      Medium   40%         2099-01-01 02:00 UTC
         let git_perms = [PermissionPromptEvent {
             id: "perm-2".to_string(),
             request: git_req,
+            render_cache: Default::default(),
         }];
         let git_ctx = RenderCtx {
             permissions: &git_perms,
@@ -599,14 +601,14 @@ Claude Sonnet      Medium   40%         2099-01-01 02:00 UTC
         let long_cmd = "wechatide -c agy automation_runtime_info --project /Users/gongyanyu/Repositories/work/miniprogram-app --verbose";
         let step = ToolStep {
             id: "tool-long".to_string(),
-            call: ToolCallUpdate::new(
+            call: std::sync::Arc::new(ToolCallUpdate::new(
                 ToolCallId::new("tc-long"),
                 ToolCallUpdateFields::new()
                     .name("run_command")
                     .title(long_cmd)
                     .status(ToolCallStatus::Completed)
                     .raw_input(serde_json::json!({ "CommandLine": long_cmd })),
-            ),
+            )),
             approved: None,
             started_at: Some(1_000),
             ended_at: Some(12_700),
@@ -931,7 +933,7 @@ Claude and GPT models Five Hour Limit Remaining 100%"
         session_state.attached_images.push(LoadedImageAttachment {
             path: "clipboard-1.png".to_string(),
             mime_type: "image/png".to_string(),
-            data: "AAAA".to_string(),
+            data: std::sync::Arc::from("AAAA"),
             size: 1024,
             width: Some(596),
             height: Some(396),

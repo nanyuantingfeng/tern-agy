@@ -109,6 +109,14 @@ pub struct AgentConnectOptions {
 pub struct PermissionPromptEvent {
     pub id: String,
     pub request: RequestPermissionRequest,
+    pub render_cache: crate::model::ToolStepCache,
+}
+
+impl PermissionPromptEvent {
+    pub fn cached_render(&self, cwd: &Path) -> Arc<crate::ui_format::CachedToolRender> {
+        self.render_cache
+            .get_or_build(cwd, || &self.request.tool_call)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -823,6 +831,7 @@ async fn run_connection_task(
                 let _ = perm_tx.send(AcpEvent::Permission(PermissionPromptEvent {
                     id: id.clone(),
                     request,
+                    render_cache: crate::model::ToolStepCache::default(),
                 }));
                 (perm_wake)();
 
@@ -1182,6 +1191,7 @@ async fn run_connection_task(
             });
 
             if let Err(err_msg) = startup_res {
+                conn_shared.lock().unwrap().pending_session = None;
                 return Err(agent_client_protocol::Error::internal_error().data(err_msg));
             }
 
@@ -1273,7 +1283,7 @@ async fn run_connection_task(
                         }
                         for img in images {
                             blocks.push(ContentBlock::Image(ImageContent::new(
-                                img.data,
+                                String::from(&*img.data),
                                 img.mime_type,
                             )));
                         }
@@ -1897,5 +1907,28 @@ mod tests {
         drop(guard);
         let res = task.await;
         assert!(res.is_err() && res.unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn permission_prompt_event_reuses_cached_render_across_frames() {
+        use agent_client_protocol::schema::v1::{
+            ToolCallId, ToolCallUpdate, ToolCallUpdateFields,
+        };
+
+        let call = ToolCallUpdate::new(
+            ToolCallId::new("tc-perm"),
+            ToolCallUpdateFields::new()
+                .name("run_command")
+                .title("cargo test"),
+        );
+        let perm = PermissionPromptEvent {
+            id: "perm-1".into(),
+            request: RequestPermissionRequest::new("sess-1", call, Vec::new()),
+            render_cache: crate::model::ToolStepCache::default(),
+        };
+        let cwd = Path::new("/tmp/workspace");
+        let r1 = perm.cached_render(cwd);
+        let r2 = perm.cached_render(cwd);
+        assert!(Arc::ptr_eq(&r1, &r2));
     }
 }

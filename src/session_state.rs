@@ -181,10 +181,28 @@ impl SessionStateManager {
         Some(prev)
     }
 
-    pub fn step_prompt_history(&mut self, history: &[String], direction: i8) -> bool {
-        if history.is_empty() {
+    pub fn step_active_prompt_history(&mut self, direction: i8) -> bool {
+        let user_count = self
+            .active_conversation
+            .entries
+            .iter()
+            .filter(|e| matches!(e, TranscriptEntry::Message(m) if m.role == MessageRole::User))
+            .count();
+        if user_count == 0 {
             return false;
         }
+        fn nth_user_prompt(conv: &Conversation, idx: usize) -> Option<&str> {
+            conv.entries
+                .iter()
+                .filter_map(|e| match e {
+                    TranscriptEntry::Message(m) if m.role == MessageRole::User => {
+                        Some(m.text.as_str())
+                    }
+                    _ => None,
+                })
+                .nth(idx)
+        }
+
         let st = &mut self.active_state;
         if direction < 0 {
             match st.history_index {
@@ -193,21 +211,23 @@ impl SessionStateManager {
                         return false;
                     }
                     st.history_stash = Some(st.draft.clone());
-                    st.history_index = Some(history.len() - 1);
+                    st.history_index = Some(user_count - 1);
                 }
                 Some(idx) if idx > 0 => {
                     st.history_index = Some(idx - 1);
                 }
                 Some(_) => return true,
             }
-            if let Some(idx) = st.history_index {
-                let value = history[idx].clone();
+            if let Some(idx) = st.history_index
+                && let Some(raw) = nth_user_prompt(&self.active_conversation, idx)
+            {
+                let value = raw.to_string();
                 let cursor = utf16_len(&value);
                 st.draft = Draft {
-                text: value,
-                cursor,
-                anchor: None,
-            };
+                    text: value,
+                    cursor,
+                    anchor: None,
+                };
             }
             return true;
         }
@@ -215,21 +235,30 @@ impl SessionStateManager {
         let Some(idx) = st.history_index else {
             return false;
         };
-        if idx + 1 < history.len() {
+        if idx + 1 < user_count {
             let next_idx = idx + 1;
             st.history_index = Some(next_idx);
-            let value = history[next_idx].clone();
-            let cursor = utf16_len(&value);
-            st.draft = Draft {
-                text: value,
-                cursor,
-                anchor: None,
-            };
+            if let Some(raw) = nth_user_prompt(&self.active_conversation, next_idx) {
+                let value = raw.to_string();
+                let cursor = utf16_len(&value);
+                st.draft = Draft {
+                    text: value,
+                    cursor,
+                    anchor: None,
+                };
+            }
         } else {
             st.draft = st.history_stash.take().unwrap_or_default();
             st.history_index = None;
         }
         true
+    }
+
+    pub fn is_retained_session(&self, session_id: &str) -> bool {
+        !session_id.is_empty()
+            && (self.active_session_id == session_id
+                || self.ui_states.contains_key(session_id)
+                || self.conversations.contains_key(session_id))
     }
 
     pub fn enqueue_prompt(
@@ -384,17 +413,6 @@ impl SessionStateManager {
         self.active_state.last_images = images;
         self.active_state.last_files = files;
         self.active_state.last_dirs = dirs;
-    }
-
-    pub fn user_prompt_history(&self) -> Vec<String> {
-        self.active_conversation
-            .entries
-            .iter()
-            .filter_map(|e| match e {
-                TranscriptEntry::Message(m) if m.role == MessageRole::User => Some(m.text.clone()),
-                _ => None,
-            })
-            .collect()
     }
 
     fn touch_lru(&mut self, id: &str) {
@@ -557,5 +575,45 @@ mod tests {
         assert_eq!(merged.images[0].index, Some(1));
         assert_eq!(merged.images[1].path, "b.png");
         assert_eq!(merged.images[1].index, Some(2));
+    }
+
+    #[test]
+    fn step_active_prompt_history_navigates_without_full_clone_and_tracks_retention() {
+        use agent_client_protocol::schema::v1::{ContentBlock, ContentChunk, SessionUpdate, TextContent};
+
+        let mut mgr = SessionStateManager::new(None, 2);
+        mgr.switch_session("s1".into(), false);
+        mgr.conversation_mut().start_prompt("first prompt".into(), None, 10);
+        mgr.conversation_mut().update(
+            &SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("agent reply"),
+            ))),
+            20,
+            None,
+        );
+        mgr.conversation_mut().start_prompt("second prompt".into(), None, 30);
+
+        // Non-empty unsent draft blocks accidental Up-arrow overwrite.
+        mgr.active_mut().draft.text = "unsent".into();
+        assert!(!mgr.step_active_prompt_history(-1));
+        assert_eq!(mgr.active().draft.text, "unsent");
+
+        mgr.active_mut().draft = Draft::default();
+        assert!(mgr.step_active_prompt_history(-1));
+        assert_eq!(mgr.active().draft.text, "second prompt");
+        assert!(mgr.step_active_prompt_history(-1));
+        assert_eq!(mgr.active().draft.text, "first prompt");
+        assert!(mgr.step_active_prompt_history(1));
+        assert_eq!(mgr.active().draft.text, "second prompt");
+        assert!(mgr.step_active_prompt_history(1));
+        assert_eq!(mgr.active().draft.text, "");
+
+        mgr.switch_session("s2".into(), false);
+        assert!(mgr.is_retained_session("s1"));
+        assert!(mgr.is_retained_session("s2"));
+        mgr.switch_session("s3".into(), false);
+        assert!(!mgr.is_retained_session("s1"));
+        assert!(mgr.is_retained_session("s2"));
+        assert!(mgr.is_retained_session("s3"));
     }
 }

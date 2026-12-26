@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::Cursor;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,7 +23,7 @@ static CLIPBOARD_IMAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageAttachment {
-    pub data: String,
+    pub data: Arc<str>,
     pub mime_type: String,
 }
 
@@ -37,7 +38,7 @@ pub struct ResourceAttachment {
 pub struct LoadedImageAttachment {
     pub path: String,
     pub mime_type: String,
-    pub data: String,
+    pub data: Arc<str>,
     pub size: u64,
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -47,7 +48,7 @@ pub struct LoadedImageAttachment {
 impl LoadedImageAttachment {
     pub fn as_acp_image(&self) -> ImageAttachment {
         ImageAttachment {
-            data: self.data.clone(),
+            data: Arc::clone(&self.data),
             mime_type: self.mime_type.clone(),
         }
     }
@@ -87,7 +88,7 @@ impl LoadedImageAttachment {
             height = height.or(Some(h));
         }
         self.mime_type = mime.to_string();
-        self.data = data.to_string();
+        self.data = Arc::from(data);
         self.size = bytes.len() as u64;
         self.width = width;
         self.height = height;
@@ -185,7 +186,7 @@ fn build_loaded_image(path: String, mime_type: &str, payload: &[u8]) -> LoadedIm
         path,
         mime_type: mime_type.to_string(),
         size: payload.len() as u64,
-        data: BASE64.encode(payload),
+        data: Arc::from(BASE64.encode(payload)),
         width: dims.map(|(w, _)| w),
         height: dims.map(|(_, h)| h),
         index: None,
@@ -1694,7 +1695,7 @@ mod tests {
         let mut img = LoadedImageAttachment {
             path: "clipboard-1.png".to_string(),
             mime_type: "image/png".to_string(),
-            data: BASE64.encode(b"old-bytes"),
+            data: Arc::from(BASE64.encode(b"old-bytes")),
             size: 9,
             width: Some(100),
             height: Some(80),

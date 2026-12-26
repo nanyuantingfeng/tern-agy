@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.6] - 2026-12-26
+
+### Fixed
+
+- Only quit on `Event::Gone` when the active Tern surface itself has closed (`!session.is_open(sf)`), avoiding premature exits when Tern evicts settled child nodes under its pane retention budget ([c6d78b8](https://github.com/nanyuantingfeng/tern-agy/commit/c6d78b8)).
+- Prune stale `session_names` / `session_titles` entries on full session list refreshes and clear `pending_session` notifications on ACP startup failure ([c6d78b8](https://github.com/nanyuantingfeng/tern-agy/commit/c6d78b8)).
+
+### Performance
+
+- Eliminate duplicate `ToolCallUpdate` allocations (`ToolStep::call: Arc<ToolCallUpdate>`, in-place `Arc::make_mut` updates, zero-clone `CachedToolRender`), release multi-MB transcript `InlineImage::data` base64 buffers after uploading to Tern blobs, and share attached/queued/retry image payloads via `Arc<str>` ([c6d78b8](https://github.com/nanyuantingfeng/tern-agy/commit/c6d78b8)).
+- Remove redundant 4 Hz `!dirty` DOM rebuilds while busy/connecting (relying on Tern's native client-side `elapsed` and `tool` timers), cache permission card renders (`PermissionPromptEvent`), `InspectTarget` payloads (`Arc`), and `ThoughtEntry` topic summaries, step prompt history without cloning all past prompts, and cache `active` state in memory inside `tern-plugin/agyx-restore` ([c6d78b8](https://github.com/nanyuantingfeng/tern-agy/commit/c6d78b8)).
+
 ## [1.0.5] - 2026-12-19
 
 ### Added
